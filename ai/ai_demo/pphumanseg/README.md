@@ -23,4 +23,4 @@ Options:
 
 ### 2.2 效果展示
 
-![pphumanseg效果图](https://developer.canaan-creative.com/api/post/attachment?id=572)
+![pphumanseg效果图](https://www.kendryte.com/api/post/attachment?id=572)

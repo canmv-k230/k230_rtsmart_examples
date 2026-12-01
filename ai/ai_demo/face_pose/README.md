@@ -29,4 +29,4 @@ Options:
 
 ### 2.2 效果展示
 
-![人脸姿态估计效果](https://kendryte-download.canaan-creative.com/k230/downloads/doc_images/ai_demo/face_pose/face_pose_result.gif)
+![人脸姿态估计效果](https://download.kendryte.com/k230/downloads/doc_images/ai_demo/face_pose/face_pose_result.gif)

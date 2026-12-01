@@ -29,4 +29,4 @@ Options:
 
 ### 2.2 效果展示
 
-![人脸解析效果](https://kendryte-download.canaan-creative.com/k230/downloads/doc_images/ai_demo/face_parse/face_parse_result.png)
+![人脸解析效果](https://download.kendryte.com/k230/downloads/doc_images/ai_demo/face_parse/face_parse_result.png)

@@ -27,4 +27,4 @@ debug_mode      是否需要调试，0、1、2分别表示不调试、简单调�
 
 ### 2.2 效果展示
 
-![局部放大器](https://kendryte-download.canaan-creative.com/k230/downloads/doc_images/ai_demo/space_resize/space_resize.gif)
+![局部放大器](https://download.kendryte.com/k230/downloads/doc_images/ai_demo/space_resize/space_resize.gif)

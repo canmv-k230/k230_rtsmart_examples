@@ -27,8 +27,8 @@ Options:
 小楠响应“我在”：
 
 <audio controls>
-  <source src="https://kendryte-download.canaan-creative.com/k230/downloads/doc_images/ai_demo/kws/wozai.mp3" type="audio/mpeg">
+  <source src="https://download.kendryte.com/k230/downloads/doc_images/ai_demo/kws/wozai.mp3" type="audio/mpeg">
   您的浏览器不支持音频元素。
 </audio>
 
-![kws检测图示](https://kendryte-download.canaan-creative.com/k230/downloads/doc_images/ai_demo/kws/kws.png)
+![kws检测图示](https://download.kendryte.com/k230/downloads/doc_images/ai_demo/kws/kws.png)

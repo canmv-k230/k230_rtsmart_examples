@@ -28,4 +28,4 @@ Options:
 
 ### 2.2 效果展示
 
-![分神提醒](https://kendryte-download.canaan-creative.com/k230/downloads/doc_images/ai_demo/distraction_reminder/distraction_reminder.gif)
+![分神提醒](https://download.kendryte.com/k230/downloads/doc_images/ai_demo/distraction_reminder/distraction_reminder.gif)

@@ -25,4 +25,4 @@ Options:
 
 ### 2.2 效果展示
 
-![抽烟检测效果](https://kendryte-download.canaan-creative.com/k230/downloads/doc_images/ai_demo/smoke_detect/sd_result.jpg)
+![抽烟检测效果](https://download.kendryte.com/k230/downloads/doc_images/ai_demo/smoke_detect/sd_result.jpg)

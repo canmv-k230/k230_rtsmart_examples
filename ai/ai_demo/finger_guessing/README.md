@@ -37,6 +37,6 @@ debug_mode      是否需要调试，0、1、2分别表示不调试、简单调�
 
 ### 2.2 效果展示
 
-![猜拳效果图](https://kendryte-download.canaan-creative.com/k230/downloads/doc_images/ai_demo/finger_guessing/guess_01.gif)
+![猜拳效果图](https://download.kendryte.com/k230/downloads/doc_images/ai_demo/finger_guessing/guess_01.gif)
 
-![猜拳效果图](https://kendryte-download.canaan-creative.com/k230/downloads/doc_images/ai_demo/finger_guessing/guess_n.gif)
+![猜拳效果图](https://download.kendryte.com/k230/downloads/doc_images/ai_demo/finger_guessing/guess_n.gif)

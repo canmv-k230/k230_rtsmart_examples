@@ -164,7 +164,7 @@ Chrome/Edge 默认启用 mDNS 隐私保护，会隐藏本地 IP 导致 WebRTC �
 
 ### RTSP 模式
 
-![alt text](https://kendryte-download.canaan-creative.com/developer/pictures/pipeline_1.png)
+![alt text](https://download.kendryte.com/developer/pictures/pipeline_1.png)
 
 ### WebRTC 模式
 
@@ -196,7 +196,7 @@ cd /sdcard/app/examples/integrated_poc/smart_ipc
 
 同时查看串口输出，会有提示"Play this stream using the URL `rtsp://<IP>:8554/test`"。在PC端使用VLC播放器打开该地址，即可通过网络接收实时画面。
 
-![alt text](https://kendryte-download.canaan-creative.com/developer/pictures/smart_ipc.png)
+![alt text](https://download.kendryte.com/developer/pictures/smart_ipc.png)
 
 ### WebRTC 模式
 

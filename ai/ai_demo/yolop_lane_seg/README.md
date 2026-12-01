@@ -21,4 +21,4 @@ Options:
  3> debug_mode      是否需要调试，0、1、2分别表示不调试、简单调试、详细调试
 ```
 
-![车道线分割效果](https://kendryte-download.canaan-creative.com/k230/downloads/doc_images/ai_demo/yolop_lane_seg/seg_result.jpg)
+![车道线分割效果](https://download.kendryte.com/k230/downloads/doc_images/ai_demo/yolop_lane_seg/seg_result.jpg)

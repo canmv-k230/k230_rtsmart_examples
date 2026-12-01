@@ -28,4 +28,4 @@ debug_mode      是否需要调试，0、1、2分别表示不调试、简单调�
 
 ### 2.2 效果展示
 
-![行人测距](https://kendryte-download.canaan-creative.com/k230/downloads/doc_images/ai_demo/person_distance/pd_result.jpg)
+![行人测距](https://download.kendryte.com/k230/downloads/doc_images/ai_demo/person_distance/pd_result.jpg)

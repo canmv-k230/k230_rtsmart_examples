@@ -27,4 +27,4 @@ Usage: ./face_detection.elf <kmodel_det> <obj_thres> <nms_thres> <input_mode> <d
 
 ### 2.2 效果展示
 
-![人脸检测效果图](https://kendryte-download.canaan-creative.com/k230/downloads/doc_images/ai_demo/face_detection/face_detect_result.jpg)
+![人脸检测效果图](https://download.kendryte.com/k230/downloads/doc_images/ai_demo/face_detection/face_detect_result.jpg)

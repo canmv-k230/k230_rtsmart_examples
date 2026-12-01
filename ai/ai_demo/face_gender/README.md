@@ -29,4 +29,4 @@ Options:
 
 ### 2.2 效果展示
 
-![性别识别效果图](https://kendryte-download.canaan-creative.com/k230/downloads/doc_images/ai_demo/face_gender/face_gender_result.png)
+![性别识别效果图](https://download.kendryte.com/k230/downloads/doc_images/ai_demo/face_gender/face_gender_result.png)

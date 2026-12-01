@@ -29,4 +29,4 @@ debug_mode      是否需要调试，0、1、2分别表示不调试、简单调�
 
 ### 2.2 效果展示
 
-![抽烟检测效果](https://developer.canaan-creative.com/api/post/attachment?id=573)
+![抽烟检测效果](https://www.kendryte.com/api/post/attachment?id=573)

@@ -4,7 +4,7 @@
 
 手掌检测采用了yolov5网络结构，backbone选取了1.0-mobilenetV2，手势识别backbone选取了1.0-mobilenetV2。使用该应用，可得到图像或视频中的每个手势的类别。可识别的类别如下以及其他手势：
 
-![支持手势](https://kendryte-download.canaan-creative.com/k230/downloads/doc_images/ai_demo/sq_handreco/img.png)
+![支持手势](https://download.kendryte.com/k230/downloads/doc_images/ai_demo/sq_handreco/img.png)
 
 ## 2.应用使用说明
 
@@ -32,4 +32,4 @@ debug_mode      是否需要调试，0、1、2分别表示不调试、简单调�
 
 ### 2.2 效果展示
 
-![简单手势识别](https://developer.canaan-creative.com/api/post/attachment?id=576)
+![简单手势识别](https://www.kendryte.com/api/post/attachment?id=576)

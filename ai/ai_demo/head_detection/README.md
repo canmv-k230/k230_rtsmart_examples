@@ -26,4 +26,4 @@ Usage: ./head_detection.elf<kmodel_det> <score_thres> <nms_thres> <input_mode> <
 
 ### 2.2 效果展示
 
-![人头检测计数](https://kendryte-download.canaan-creative.com/k230/downloads/doc_images/ai_demo/head_detection/head_detection_result.jpg)
+![人头检测计数](https://download.kendryte.com/k230/downloads/doc_images/ai_demo/head_detection/head_detection_result.jpg)

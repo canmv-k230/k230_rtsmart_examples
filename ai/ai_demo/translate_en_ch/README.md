@@ -25,4 +25,4 @@ translate_en_ch.elf translate_encoder.kmodel translate_decoder.kmodel trans_src.
 
 ### 2.2 效果展示
 
-![英译中](https://kendryte-download.canaan-creative.com/k230/downloads/doc_images/ai_demo/translate_en_ch/translate_result.jpg)
+![英译中](https://download.kendryte.com/k230/downloads/doc_images/ai_demo/translate_en_ch/translate_result.jpg)

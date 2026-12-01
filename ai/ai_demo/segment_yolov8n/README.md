@@ -34,4 +34,4 @@ debug_mode   是否需要调试，0、1、2分别表示不调试、简单调试�
 
 ### 2.2 效果展示
 
-![yolov8分割效果](https://kendryte-download.canaan-creative.com/k230/downloads/doc_images/ai_demo/segment_yolov8n/person.jpg)
+![yolov8分割效果](https://download.kendryte.com/k230/downloads/doc_images/ai_demo/segment_yolov8n/person.jpg)

@@ -26,6 +26,6 @@ Options:
 
 ### 2.2 效果展示
 
-![多目标跟踪](https://kendryte-download.canaan-creative.com/k230/downloads/doc_images/ai_demo/bytetrack/150.jpg)
+![多目标跟踪](https://download.kendryte.com/k230/downloads/doc_images/ai_demo/bytetrack/150.jpg)
 
-![多目标跟踪](https://kendryte-download.canaan-creative.com/k230/downloads/doc_images/ai_demo/bytetrack/188.jpg)
+![多目标跟踪](https://download.kendryte.com/k230/downloads/doc_images/ai_demo/bytetrack/188.jpg)

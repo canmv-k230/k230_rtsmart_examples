@@ -30,4 +30,4 @@ Options:
 
 ### 2.2 效果展示
 
-![是否佩戴口罩识别](https://kendryte-download.canaan-creative.com/k230/downloads/doc_images/ai_demo/face_mask/face_mask_result.png)
+![是否佩戴口罩识别](https://download.kendryte.com/k230/downloads/doc_images/ai_demo/face_mask/face_mask_result.png)

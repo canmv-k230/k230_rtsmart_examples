@@ -25,6 +25,6 @@ Options:
 
 ### 2.2 效果展示
 
-![信号灯检测效果](https://kendryte-download.canaan-creative.com/k230/downloads/doc_images/ai_demo/traffic_light_detect/td_result_111_r.jpg)
+![信号灯检测效果](https://download.kendryte.com/k230/downloads/doc_images/ai_demo/traffic_light_detect/td_result_111_r.jpg)
 
-![信号灯检测效果](https://kendryte-download.canaan-creative.com/k230/downloads/doc_images/ai_demo/traffic_light_detect/td_result_222_r.jpg)
+![信号灯检测效果](https://download.kendryte.com/k230/downloads/doc_images/ai_demo/traffic_light_detect/td_result_222_r.jpg)

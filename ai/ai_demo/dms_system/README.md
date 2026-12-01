@@ -33,4 +33,4 @@ Usage: ./dms.elf <face_kmodel_det> <face_obj_thres> <face_nms_thres> <hand_kmode
 
 ### 2.2 效果展示
 
-![dms效果](https://kendryte-download.canaan-creative.com/k230/downloads/doc_images/ai_demo/dms_system/dms.gif)
+![dms效果](https://download.kendryte.com/k230/downloads/doc_images/ai_demo/dms_system/dms.gif)

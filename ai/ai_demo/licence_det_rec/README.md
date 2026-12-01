@@ -31,4 +31,4 @@ debug_mode      是否需要调试，0、1、2分别表示不调试、简单调�
 
 ### 2.2 效果展示
 
-![车牌检测识别效果](https://kendryte-download.canaan-creative.com/k230/downloads/doc_images/ai_demo/licence_det_rec/licence_rec.jpg)
+![车牌检测识别效果](https://download.kendryte.com/k230/downloads/doc_images/ai_demo/licence_det_rec/licence_rec.jpg)

@@ -32,6 +32,6 @@ debug_mode   是否需要调试，0、1、2分别表示不调试、简单调试�
 
 ### 2.2 效果展示
 
-![目标检测](https://kendryte-download.canaan-creative.com/k230/downloads/doc_images/ai_demo/object_detect_yolov8n/person.jpg)
+![目标检测](https://download.kendryte.com/k230/downloads/doc_images/ai_demo/object_detect_yolov8n/person.jpg)
 
-![目标检测](https://kendryte-download.canaan-creative.com/k230/downloads/doc_images/ai_demo/object_detect_yolov8n/bird.jpg)
+![目标检测](https://download.kendryte.com/k230/downloads/doc_images/ai_demo/object_detect_yolov8n/bird.jpg)

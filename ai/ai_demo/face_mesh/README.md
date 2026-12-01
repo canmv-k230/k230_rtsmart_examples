@@ -28,4 +28,4 @@ Options:
 
 ### 2.2 效果展示
 
-![人脸3D网格效果](https://kendryte-download.canaan-creative.com/k230/downloads/doc_images/ai_demo/face_mesh/face_mesh_result.jpg)
+![人脸3D网格效果](https://download.kendryte.com/k230/downloads/doc_images/ai_demo/face_mesh/face_mesh_result.jpg)

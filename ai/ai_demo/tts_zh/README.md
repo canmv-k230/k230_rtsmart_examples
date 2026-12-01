@@ -27,4 +27,4 @@ Options:
 
 ### 2.2效果展示
 
-![中文文本转语音](https://kendryte-download.canaan-creative.com/k230/downloads/doc_images/ai_demo/tts_zh/tts_zh.png)
+![中文文本转语音](https://download.kendryte.com/k230/downloads/doc_images/ai_demo/tts_zh/tts_zh.png)

@@ -41,4 +41,4 @@ Options:
 
 ### 2.2 效果展示
 
-![人体属性检测](https://kendryte-download.canaan-creative.com/k230/downloads/doc_images/ai_demo/person_attr/person_attr_result.jpg)
+![人体属性检测](https://download.kendryte.com/k230/downloads/doc_images/ai_demo/person_attr/person_attr_result.jpg)

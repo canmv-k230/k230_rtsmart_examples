@@ -28,4 +28,4 @@ Options:
 
 ### 2.2 效果展示
 
-![异常检测](https://kendryte-download.canaan-creative.com/k230/downloads/doc_images/ai_demo/anomaly_det/anomaly_detection_result.jpg)
+![异常检测](https://download.kendryte.com/k230/downloads/doc_images/ai_demo/anomaly_det/anomaly_detection_result.jpg)

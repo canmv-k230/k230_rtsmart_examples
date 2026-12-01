@@ -27,4 +27,4 @@ Options:
 
 ### 2.2 效果展示
 
-![行人检测](https://kendryte-download.canaan-creative.com/k230/downloads/doc_images/ai_demo/person_detect/pd_result.jpg)
+![行人检测](https://download.kendryte.com/k230/downloads/doc_images/ai_demo/person_detect/pd_result.jpg)

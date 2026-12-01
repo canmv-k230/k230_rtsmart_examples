@@ -24,4 +24,4 @@ Options:
 
 ### 2.2 效果展示
 
-![蹲起动作计数](https://kendryte-download.canaan-creative.com/k230/downloads/doc_images/ai_demo/fitness/fitness.gif)
+![蹲起动作计数](https://download.kendryte.com/k230/downloads/doc_images/ai_demo/fitness/fitness.gif)

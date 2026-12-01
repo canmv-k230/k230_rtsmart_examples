@@ -29,6 +29,6 @@ Options:
 
 ### 2.2 效果展示
 
-![人脸深度图](https://kendryte-download.canaan-creative.com/k230/downloads/doc_images/ai_demo/face_alignment/face_depth.jpg)
+![人脸深度图](https://download.kendryte.com/k230/downloads/doc_images/ai_demo/face_alignment/face_depth.jpg)
 
-![人脸PNCC图](https://kendryte-download.canaan-creative.com/k230/downloads/doc_images/ai_demo/face_alignment/face_pncc.jpg)
+![人脸PNCC图](https://download.kendryte.com/k230/downloads/doc_images/ai_demo/face_alignment/face_pncc.jpg)

@@ -27,4 +27,4 @@ Options:
 
 ### 2.2 效果展示
 
-![注视估计效果](https://kendryte-download.canaan-creative.com/k230/downloads/doc_images/ai_demo/eye_gaze/eye_gaze.gif)
+![注视估计效果](https://download.kendryte.com/k230/downloads/doc_images/ai_demo/eye_gaze/eye_gaze.gif)

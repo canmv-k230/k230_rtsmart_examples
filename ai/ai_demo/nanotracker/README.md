@@ -28,7 +28,7 @@ Options:
 
 当屏幕显示绿色框时，请将目标移入框中。
 
-![注册过程](https://kendryte-download.canaan-creative.com/k230/downloads/doc_images/ai_demo/nanotracker/output1.gif)
+![注册过程](https://download.kendryte.com/k230/downloads/doc_images/ai_demo/nanotracker/output1.gif)
 
 #### 2.2.2 移动目标
 
@@ -36,7 +36,7 @@ Options:
 
 需要注意的是，千万不要移动太快，否则小tracker可能会跟不上。
 
-![跟踪过程](https://kendryte-download.canaan-creative.com/k230/downloads/doc_images/ai_demo/nanotracker/output2.gif)
+![跟踪过程](https://download.kendryte.com/k230/downloads/doc_images/ai_demo/nanotracker/output2.gif)
 
 如果框大小不合适，请修改源码文件  cv2_utils.h  第42行  MARGIN 系数
 
@@ -46,4 +46,4 @@ Options:
 
 ## 3.效果展示
 
-![单目标跟踪效果](https://kendryte-download.canaan-creative.com/k230/downloads/doc_images/ai_demo/nanotracker/nanotracker.gif)
+![单目标跟踪效果](https://download.kendryte.com/k230/downloads/doc_images/ai_demo/nanotracker/nanotracker.gif)

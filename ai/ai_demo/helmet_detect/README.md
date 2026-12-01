@@ -25,4 +25,4 @@ Options:
 
 ### 2.2 效果展示
 
-![安全帽检测效果](https://kendryte-download.canaan-creative.com/k230/downloads/doc_images/ai_demo/helmet_detect/helmet_detect.gif)
+![安全帽检测效果](https://download.kendryte.com/k230/downloads/doc_images/ai_demo/helmet_detect/helmet_detect.gif)

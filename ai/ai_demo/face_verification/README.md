@@ -28,6 +28,6 @@ Options:
 
 ### 2.2 效果展示
 
-![人脸验证效果图](https://developer.canaan-creative.com/api/post/attachment?id=571)
+![人脸验证效果图](https://www.kendryte.com/api/post/attachment?id=571)
 
 两张图片存在人脸的相似度达到81.1，设置的阈值为75，因此可以认定两张图片中的人脸属于同一个人。
