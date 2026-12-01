@@ -35,7 +35,7 @@
  *   sample_vicap_sensor -c 20 -ofmt 3 -dump 1          # RAW dump (ONLINE)
  *   sample_vicap_sensor -c 20 -width 2592 -height 1944 -lane 4
  *
- * Interactive: d / d <n> dump frames; q quit.
+ * Interactive: d / d <n> dump frames; h dump HDR long/short; q quit.
  */
 
 #include <errno.h>
@@ -394,6 +394,57 @@ out_release:
     (*dump_count)++;
 }
 
+/* MI HDR writes each exposure as packed RAW12 before stitching. The first
+ * stitch buffer holds long, then short, then very-short back to back. */
+extern void *hdr_buf_base_vir_addr;
+
+static void sample_vicap_dump_hdr_exposures(void)
+{
+    static const char *exposure_name[] = { "long", "short", "vs" };
+    k_u32 width = g_sensor_info.width;
+    k_u32 height = g_sensor_info.height;
+    k_u32 frames = 0;
+    k_u32 i;
+
+    if (g_sensor_info.hdr_mode == VICAP_VCID_HDR_2FRAME)
+        frames = 2;
+    else if (g_sensor_info.hdr_mode == VICAP_VCID_HDR_3FRAME)
+        frames = 3;
+    else {
+        printf("HDR exposure dump needs a 2-frame or 3-frame VC sensor mode (hdr_mode=%d)\n",
+               g_sensor_info.hdr_mode);
+        return;
+    }
+    if (hdr_buf_base_vir_addr == NULL || width == 0 || height == 0) {
+        printf("ERROR: HDR stitch buffer is not ready\n");
+        return;
+    }
+
+    k_u32 data_size = width * height * 3 / 2;
+    for (i = 0; i < frames; i++) {
+        char filename[128];
+        FILE *file;
+        void *src = (k_u8 *)hdr_buf_base_vir_addr + (size_t)data_size * i;
+
+        snprintf(filename, sizeof(filename), "hdr_%s_%ux%u.raw12",
+                 exposure_name[i], width, height);
+        file = fopen(filename, "wb");
+        if (!file) {
+            printf("ERROR: Failed to open %s (%s)\n", filename, strerror(errno));
+            return;
+        }
+        if (fwrite(src, 1, data_size, file) != data_size) {
+            printf("ERROR: Short write on %s\n", filename);
+            fclose(file);
+            return;
+        }
+        fclose(file);
+        printf("HDR %s saved: %s (%u bytes, packed RAW12, 2 pixels / 3 bytes)\n",
+               exposure_name[i], filename, data_size);
+    }
+    printf("Saved stitch buffer 0. The writer rotates through 4 buffers.\n");
+}
+
 static void run_dump_loop(k_u32 auto_dump_count)
 {
     k_u32 dump_count = 0;
@@ -409,7 +460,7 @@ static void run_dump_loop(k_u32 auto_dump_count)
         return;
     }
 
-    printf("Commands: d / d <n> dump, q quit\n");
+    printf("Commands: d / d <n> dump, h dump HDR long/short, q quit\n");
     while (g_app_run) {
         char cmd_buf[64];
 
@@ -432,6 +483,8 @@ static void run_dump_loop(k_u32 auto_dump_count)
             printf("Dumping %d frame(s)...\n", count);
             for (int i = 0; i < count; i++)
                 sample_vicap_dump_frame(VICAP_DEV_ID_0, VICAP_CHN_ID_0, &dump_count);
+        } else if (cmd == 'h' || cmd == 'H') {
+            sample_vicap_dump_hdr_exposures();
         } else if (cmd == 'q' || cmd == 'Q') {
             printf("Exiting...\n");
             break;
@@ -816,6 +869,10 @@ static k_s32 sample_vicap_init(const sample_params_t *p, k_u32 out_width, k_u32 
     if (p->ch0_format == CH0_FMT_RAW && dnr3_use) {
         dnr3_use = K_FALSE;
         printf("INFO: RAW dump (-ofmt 3): auto disable DNR3\n");
+    }
+    if (sensor_info.hdr_mode != VICAP_LINERA_MODE && dnr3_use) {
+        dnr3_use = K_FALSE;
+        printf("INFO: HDR sensor mode: auto disable DNR3\n");
     }
 
     memset(&dev_attr, 0, sizeof(dev_attr));

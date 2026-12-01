@@ -148,6 +148,13 @@ if RTSMART_ENABLE_MPP_EXAMPLES
       help
         Vicap Bind to Display and Dump to File
 
+  config RTSMART_MPP_ENABLE_SAMPLE_DUAL_SENSOR
+      bool "Enable Build sample_dual_sensor"
+      default n
+      help
+        Preview two MIPI sensors side by side. Each sensor opens one VICAP
+        channel. Defaults are CSI0 and CSI1 at 1280x720@30.
+
   config RTSMART_MPP_ENABLE_SAMPLE_SENSOR_IRCUT
       bool "Enable Build sample_sensor_ircut"
       default n
