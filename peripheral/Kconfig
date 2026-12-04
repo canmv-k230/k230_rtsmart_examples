@@ -88,7 +88,19 @@ if RTSMART_ENABLE_PERIPHERAL_EXAMPLES
 
     config RTSMART_PERIPHERAL_ENABLE_OTA
         bool "Enable Build ota"
+        depends on ENABLE_OTA
         default y
+
+    config RTSMART_PERIPHERAL_ENABLE_OTA_CLIENT
+        bool "Enable Build ota_client (resumable HTTP/HTTPS OTA)"
+        depends on ENABLE_OTA
+        default y
+        select RTSMART_3RD_PARTY_ENABLE_CJSON
+        select RTSMART_3RD_PARTY_ENABLE_MBEDTLS
+        help
+            Build ota_client.elf: resumable HTTP(S) OTA v2 client with
+            JSON manifest polling, Range resume, direct-to-flash streaming,
+            and mbedTLS TLS support.
 
     config RTSMART_PERIPHERAL_ENABLE_PM
         bool "Enable Build pm"
