@@ -43,9 +43,9 @@ all: $(BIN)
 	@$(ECHO) [BUILD] examples peripheral $(DIR) done.
 
 # Rule to link the final ELF - Order-only dependency on directory
-$(BIN): $(OBJS) | $(OBJ_DIRS)
+$(BIN): $(OBJS) $(lib_rtsmart_hal_lib_dir)/libmodem.a | $(OBJ_DIRS)
 	@echo "[LD] $@"
-	$(Q)$(CXX) $(CFLAGS) $^ $(LDFLAGS) -o $@
+	$(Q)$(CXX) $(CFLAGS) $(OBJS) $(LDFLAGS) -o $@
 	$(Q)$(STRIP) $@
 
 # Rule for C objects - Order-only dependency on directory

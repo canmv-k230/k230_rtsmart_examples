@@ -8,7 +8,7 @@
  *     cycle       init -> wake -> enter_edrx(联网 + 关机全流程)
  *     edrx        init -> enter_edrx(只关机,不联网)
  *     imei        init -> 读 IMEI,然后退出(会话已建立时运行)
- *   gpio=NN          覆盖 REQ_READY GPIO(默认 26)
+ *   gpio=NN          覆盖 REQ_READY GPIO
  *   at=/dev/ttyUSBX  覆盖 AT 口(默认 /dev/ttyUSB2)
  *
  * IMEI 特意不放在联网路径里(会多一次 AT 往返),需要时用 imei 模式。
