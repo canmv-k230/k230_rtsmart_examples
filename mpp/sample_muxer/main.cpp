@@ -31,24 +31,19 @@ public:
     virtual void OnAEncData(k_u32 chn_id, k_u8*pdata,size_t size,k_u64 time_stamp) override
     {
         std::unique_lock<std::mutex> lck(frame_muxer_mutex_);
-        if (first_frame_time_stamp_ == 0)
-        {
-            return ;
-        }
         if (started_)
         {
+            if (!have_audio_pts_) {
+                printf("capture first audio pts_us: %llu\n", (unsigned long long)time_stamp);
+                have_audio_pts_ = true;
+            }
             k_mp4_frame_data_s frame_data;
             memset(&frame_data, 0, sizeof(frame_data));
             frame_data.codec_id = K_MP4_CODEC_ID_G711U;
             frame_data.data = pdata;
             frame_data.data_length = size;
-            frame_data.time_stamp = time_stamp - first_frame_time_stamp_;
-            if (frame_data.time_stamp < 0)
-            {
-                printf("audio frame_data timestamp <0,return\n");
-                return ;
-            }
-            k_u32 ret = kd_mp4_write_frame(mp4_muxer_, audio_track_handle_, &frame_data);
+            frame_data.time_stamp = time_stamp;
+            int ret = kd_mp4_write_frame(mp4_muxer_, audio_track_handle_, &frame_data);
             if (ret < 0)
             {
                 printf("mp4 write audio frame failed.\n");
@@ -59,15 +54,15 @@ public:
     }
 
     // IOnVEncData
-    virtual void OnVEncData(k_u32 chn_id, void *data, size_t size, k_venc_pack_type type, uint64_t first_time_stamp) override
+    virtual void OnVEncData(k_u32 chn_id, void *data, size_t size, k_venc_pack_type type, uint64_t time_stamp) override
     {
         std::unique_lock<std::mutex> lck(frame_muxer_mutex_);
-        if (first_frame_time_stamp_ == 0)
-        {
-            first_frame_time_stamp_ = first_time_stamp;
-        }
         if (started_)
         {
+        if (!have_video_pts_ && type != K_VENC_HEADER) {
+            printf("capture first video pts_us: %llu\n", (unsigned long long)time_stamp);
+            have_video_pts_ = true;
+        }
         if (video_stream_count_ % 30 == 0)
             printf("recv count:%d, chn:%d, len:%d\n", video_stream_count_, 0, size);
         video_stream_count_++;
@@ -77,9 +72,9 @@ public:
         frame_data.codec_id = _get_mp4_codec_type(config_.video_type);
         frame_data.data =  (uint8_t *)data;
         frame_data.data_length = size;
-        frame_data.time_stamp = first_time_stamp - first_frame_time_stamp_;
+        frame_data.time_stamp = time_stamp;
 
-        k_u32 ret = kd_mp4_write_frame(mp4_muxer_, video_track_handle_, &frame_data);
+        int ret = kd_mp4_write_frame(mp4_muxer_, video_track_handle_, &frame_data);
         if (ret < 0) {
             printf("mp4 write video frame failed.\n");
             return ;
@@ -123,9 +118,16 @@ public:
     {
         if (started_)
             return 0;
-        media_.StartAiAEnc();
-        media_.StartVcapVEnc();
         started_ = true;
+        if (media_.StartAiAEnc() != 0) {
+            started_ = false;
+            return -1;
+        }
+        if (media_.StartVcapVEnc() != 0) {
+            started_ = false;
+            media_.StopAiAEnc();
+            return -1;
+        }
         return 0;
     }
     int Stop()
@@ -244,13 +246,13 @@ private:
 
     std::mutex frame_muxer_mutex_;
 
-    std::atomic<uint64_t> first_frame_time_stamp_{0};
-    uint64_t video_first_time_stamp_{0};
+    bool have_audio_pts_{false};
+    bool have_video_pts_{false};
 };
 
 static void show_usage(char* pname)
 {
-    printf("Usage: ./%s -o *.mp4 [-L <2|4>]\n",pname);
+    printf("Usage: ./%s -o *.mp4 [-L <2|4>] [-t <seconds>]\n",pname);
     printf("-o: save mp4 path file name\n");
     printf("-L: MIPI lane preference (2/4), default ANY\n");
 }
@@ -272,11 +274,20 @@ int main(int argc, char *argv[])
         .audio_channel_cnt = 2,
         .pitch_shift_semitones = 0};
     k_vicap_mipi_lane_pref lane_pref = VICAP_MIPI_LANE_PREF_ANY;
+    unsigned duration_s = 0;
 
     if (argc > 1)
     {
         for (int i = 1; i < argc; i += 2)
         {
+            if (strcmp(argv[i], "-h") == 0) {
+                show_usage(argv[0]);
+                return 0;
+            }
+            if (i + 1 == argc) {
+                show_usage(argv[0]);
+                return -1;
+            }
             if (strcmp(argv[i], "-o") == 0)
             {
                 memset(g_mp4_pathname,0,sizeof(g_mp4_pathname));
@@ -295,10 +306,13 @@ int main(int argc, char *argv[])
                     return -1;
                 }
             }
-            else if (strcmp(argv[i], "-h") == 0)
+            else if (strcmp(argv[i], "-t") == 0)
             {
-                show_usage(argv[0]);
-                return 0;
+                char *end;
+                auto seconds = strtoul(argv[i + 1], &end, 10);
+                if (end == argv[i + 1] || *end || seconds == 0 || seconds > 86400)
+                    return -1;
+                duration_s = seconds;
             }
         }
     }
@@ -316,9 +330,14 @@ int main(int argc, char *argv[])
         std::cout << "mp4muxer Init failed." << std::endl;
         return -1;
     }
-    mp4muxer->Start();
+    if (mp4muxer->Start() < 0) {
+        mp4muxer->DeInit();
+        delete mp4muxer;
+        return -1;
+    }
 
-    while (!g_exit_flag)
+    const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(duration_s);
+    while (!g_exit_flag && (!duration_s || std::chrono::steady_clock::now() < end))
     {
         std::this_thread::sleep_for(100ms);
     }

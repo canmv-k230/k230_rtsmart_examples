@@ -7,8 +7,10 @@
 #include <semaphore.h>
 #include <stdlib.h>
 #include <errno.h>
+#include <stdint.h>
 #include "player_res.h"
 #include "mpi_vdec_api.h"
+#include "mpi_vo_api.h"
 #include "mpi_sys_api.h"
 #include "mpi_ao_api.h"
 #include "mpi_adec_api.h"
@@ -33,7 +35,13 @@ static k_u32 g_max_sample_rate = 48000;
 
 static k_audio_stream g_audio_stream;
 static k_u32 g_audio_pool_id;
-static int g_enc_frame_len = 0;
+static k_u32 g_enc_frame_len;
+static k_u32 g_audio_rate, g_audio_channels, g_audio_bytes;
+static k_u64 g_audio_samples;
+static k_u8 g_audio_silence;
+static ao_ctrl_fn g_ao_ctrl_cb;
+static k_bool g_vo_bound;
+static k_vdec_chn_attr g_vdec_attr;
 static k_s32 kd_sample_ao_stop(k_u32 dev,k_u32 chn);
 
 typedef struct
@@ -58,6 +66,12 @@ typedef struct
 } sample_vdec_conf_t;
 
 static sample_vdec_conf_t g_vdec_conf[VDEC_MAX_CHN_NUMS];
+static disp_abort_fn g_disp_abort_cb = NULL;
+
+void disp_set_abort_cb(disp_abort_fn cb)
+{
+    g_disp_abort_cb = cb;
+}
 
 static k_s32 _vdec_vb_create_pool(int ch)
 {
@@ -173,7 +187,7 @@ static k_s32 kd_sample_vdec_unbind_vo(k_u32 chn_num, k_u32 vo_dev, k_u32 vo_chn)
     return ret;
 }
 
-static k_s32 _initvo(k_u32 width,k_u32 height,k_u32 vdec_chn,int type)
+static k_s32 _initvo(k_u32 width,k_u32 height,k_u32 vdec_chn,int type,k_bool bind)
 {
     //init vo
     display_set_connector_type((k_connector_type)type);
@@ -183,7 +197,7 @@ static k_s32 _initvo(k_u32 width,k_u32 height,k_u32 vdec_chn,int type)
         return K_FAILED;
     }
 
-    if (K_SUCCESS != kd_sample_vdec_bind_vo(vdec_chn, 0, BIND_VO_LAYER))
+    if (bind && K_SUCCESS != kd_sample_vdec_bind_vo(vdec_chn, 0, BIND_VO_LAYER))
     {
         printf("kd_sample_vdec_bind_vo failed\n");
         display_layer_deinit();
@@ -191,10 +205,11 @@ static k_s32 _initvo(k_u32 width,k_u32 height,k_u32 vdec_chn,int type)
         return K_FAILED;
     }
 
+    g_vo_bound = bind;
     return K_SUCCESS;
 }
 
-k_s32 disp_open(k_payload_type video_dec_type,k_u32 width,k_u32 height,int type)
+k_s32 disp_open_mode(k_payload_type video_dec_type,k_u32 width,k_u32 height,int type,k_bool bind)
 {
     int ch = 0;
 
@@ -211,10 +226,12 @@ k_s32 disp_open(k_payload_type video_dec_type,k_u32 width,k_u32 height,int type)
     }
 
     k_vdec_chn_attr attr;
+    memset(&attr, 0, sizeof(attr));
     attr.pic_width = VDEC_MAX_WIDTH;
     attr.pic_height = VDEC_MAX_HEIGHT;
     attr.stream_buf_size = STREAM_BUF_SIZE;
     attr.type = video_dec_type;
+    g_vdec_attr = attr;
 
     if (K_SUCCESS != kd_mpi_vdec_create_chn(ch, &attr))
     {
@@ -228,7 +245,7 @@ k_s32 disp_open(k_payload_type video_dec_type,k_u32 width,k_u32 height,int type)
         return K_FAILED;
     }
 
-    if (_initvo(width, height, ch, type) != K_SUCCESS)
+    if (_initvo(width, height, ch, type, bind) != K_SUCCESS)
     {
         kd_mpi_vdec_stop_chn(ch);
         kd_mpi_vdec_destroy_chn(ch);
@@ -240,6 +257,37 @@ k_s32 disp_open(k_payload_type video_dec_type,k_u32 width,k_u32 height,int type)
     return K_SUCCESS;
 }
 
+k_s32 disp_open(k_payload_type video_dec_type,k_u32 width,k_u32 height,int type)
+{
+    return disp_open_mode(video_dec_type, width, height, type, K_TRUE);
+}
+
+k_s32 disp_get_frame(k_video_frame_info *frame)
+{
+    k_vdec_supplement_info supplement = {0};
+    return kd_mpi_vdec_get_frame(0, frame, &supplement, 50);
+}
+
+k_s32 disp_finish_frame(k_video_frame_info *frame, k_bool show)
+{
+    k_s32 ret = show ? kd_mpi_vo_insert_frame(BIND_VO_LAYER, frame) : K_SUCCESS;
+    k_s32 release = kd_mpi_vdec_release_frame(0, frame);
+    return ret != K_SUCCESS ? ret : release;
+}
+
+k_s32 disp_vdec_eos_reached(k_bool *eos)
+{
+    if (!eos)
+        return K_FAILED;
+    *eos = K_FALSE;
+    k_vdec_chn_status status;
+    memset(&status, 0, sizeof(status));
+    k_s32 ret = kd_mpi_vdec_query_status(g_vdec_conf[0].ch_id, &status);
+    if (ret != K_SUCCESS)
+        return ret;
+    *eos = status.end_of_stream ? K_TRUE : K_FALSE;
+    return K_SUCCESS;
+}
 
 static k_s32 g_mmap_fd_tmp = 0;
 static void *_sys_mmap(k_u64 phys_addr, k_u32 size)
@@ -343,12 +391,14 @@ k_s32 disp_play(k_u8*pdata,k_u32 len,k_u64 timestamp,k_bool end_stream)
 
     blk_size = len;
 
-    for (int retry = 0; retry < 100; retry++)
+    for (int retry = 0; retry < 300; retry++)
     {
+        if (g_disp_abort_cb && g_disp_abort_cb())
+            return DISP_PLAY_ABORTED;
         ret = kd_sample_sys_get_vb_block_from_pool_id(poolid, &phys_addr, blk_size, NULL);
         if (K_SUCCESS != ret)
         {
-            usleep(30000);
+            usleep(10000);
             continue;
         }
         break;
@@ -367,15 +417,35 @@ k_s32 disp_play(k_u8*pdata,k_u32 len,k_u64 timestamp,k_bool end_stream)
         return K_FAILED;
     }
 
-    memcpy(virt_addr,pdata,len);
+    if (len > 0 && pdata)
+        memcpy(virt_addr, pdata, len);
     stream.phy_addr = phys_addr;
     stream.len = len;
     stream.pts = timestamp;
     stream.end_of_stream = end_stream;
 
-    ret = kd_mpi_vdec_send_stream(0, &stream, -1);
+    if (g_vo_bound) {
+        ret = kd_mpi_vdec_send_stream(0, &stream, -1);
+    } else {
+        int max_tries = end_stream ? 20 : 10;
+        for (int send_try = 0; send_try < max_tries; send_try++) {
+            if (g_disp_abort_cb && g_disp_abort_cb()) {
+                _sys_munmap(phys_addr, virt_addr, blk_size);
+                kd_sample_sys_release_vb_block(phys_addr, blk_size);
+                return DISP_PLAY_ABORTED;
+            }
+            ret = kd_mpi_vdec_send_stream(0, &stream, 50);
+            if (ret == K_SUCCESS)
+                break;
+        }
+    }
     if (K_SUCCESS != ret)
     {
+        if (g_disp_abort_cb && g_disp_abort_cb()) {
+            _sys_munmap(phys_addr, virt_addr, blk_size);
+            kd_sample_sys_release_vb_block(phys_addr, blk_size);
+            return DISP_PLAY_ABORTED;
+        }
         printf("kd_mpi_vdec_send_stream failed\n");
         _sys_munmap(phys_addr, virt_addr, blk_size);
         kd_sample_sys_release_vb_block(phys_addr, blk_size);
@@ -389,39 +459,75 @@ k_s32 disp_play(k_u8*pdata,k_u32 len,k_u64 timestamp,k_bool end_stream)
         return K_FAILED;
     }
 
-    if(end_stream)
+    if (end_stream && g_vo_bound)
     {
-        // check vdec over
-        k_vdec_chn_status status;
-        while (1)
+        /* Bound VO mode has no present_thread to poll VDEC EOS; wait bounded & cancellably. */
+        for (int retry = 0; retry < 2000; ++retry)
         {
-            ret = kd_mpi_vdec_query_status(vdec_conf->ch_id, &status);
+            if (g_disp_abort_cb && g_disp_abort_cb())
+                return DISP_PLAY_ABORTED;
+            k_bool eos = K_FALSE;
+            ret = disp_vdec_eos_reached(&eos);
             if (K_SUCCESS != ret)
             {
                 printf("kd_mpi_vdec_query_status failed\n");
-                break;
+                return K_FAILED;
             }
-
-            if (status.end_of_stream)
+            if (eos)
             {
                 printf("%s>ch %d, receive eos\n", __func__, vdec_conf->ch_id);
-                break;
+                return K_SUCCESS;
             }
-            usleep(100);
+            usleep(1000);
         }
+        printf("%s>ch %d, wait eos timeout\n", __func__, vdec_conf->ch_id);
+        return K_FAILED;
     }
 
+    return K_SUCCESS;
+}
+
+k_s32 disp_reset(void)
+{
+    int ch = 0;
+
+    if (g_vo_bound && K_SUCCESS != kd_sample_vdec_unbind_vo(ch, 0, BIND_VO_LAYER)) {
+        printf("disp_reset: unbind vo failed\n");
+        return K_FAILED;
+    }
+    if (K_SUCCESS != kd_mpi_vdec_stop_chn(ch)) {
+        printf("disp_reset: stop chn failed\n");
+        return K_FAILED;
+    }
+    if (K_SUCCESS != kd_mpi_vdec_destroy_chn(ch)) {
+        printf("disp_reset: destroy chn failed\n");
+        return K_FAILED;
+    }
+    if (K_SUCCESS != kd_mpi_vdec_create_chn(ch, &g_vdec_attr)) {
+        printf("disp_reset: create chn failed\n");
+        return K_FAILED;
+    }
+    if (K_SUCCESS != kd_mpi_vdec_start_chn(ch)) {
+        printf("disp_reset: start chn failed\n");
+        return K_FAILED;
+    }
+    if (g_vo_bound && K_SUCCESS != kd_sample_vdec_bind_vo(ch, 0, BIND_VO_LAYER)) {
+        printf("disp_reset: bind vo failed\n");
+        return K_FAILED;
+    }
     return K_SUCCESS;
 }
 
 k_s32 disp_close()
 {
     int ch = 0;
-    if (K_SUCCESS != kd_sample_vdec_unbind_vo(ch, 0, BIND_VO_LAYER))
+    g_disp_abort_cb = NULL;
+    if (g_vo_bound && K_SUCCESS != kd_sample_vdec_unbind_vo(ch, 0, BIND_VO_LAYER))
     {
         printf("kd_sample_vdec_unbind_vo failed\n");
         return K_FAILED;
     }
+    g_vo_bound = K_FALSE;
 
     if (K_SUCCESS != kd_mpi_vdec_stop_chn(ch))
     {
@@ -538,7 +644,10 @@ static k_s32 kd_sample_ao_start(k_u32 dev,k_u32 chn)
 
 k_s32 ao_open(k_s32 s32SampleRate, k_s32 s32ChanNum,k_payload_type audio_dec_type, k_bool avsync)
 {
-    k_aio_dev_attr aio_dev_attr;
+    if (s32SampleRate < AUDIO_PERSEC_DIV_NUM ||
+        (s32ChanNum != 1 && s32ChanNum != 2))
+        return K_FAILED;
+    k_aio_dev_attr aio_dev_attr = {0};
     aio_dev_attr.audio_type = KD_AUDIO_OUTPUT_TYPE_I2S;
     aio_dev_attr.avsync = avsync;
     aio_dev_attr.kd_audio_attr.i2s_attr.sample_rate = s32SampleRate;
@@ -562,7 +671,7 @@ k_s32 ao_open(k_s32 s32SampleRate, k_s32 s32ChanNum,k_payload_type audio_dec_typ
         return K_FAILED;
     }
 
-    k_adec_chn_attr adec_chn_attr;
+    k_adec_chn_attr adec_chn_attr = {0};
     adec_chn_attr.type = audio_dec_type;
     adec_chn_attr.buf_size = AUDIO_PERSEC_DIV_NUM;
     adec_chn_attr.point_num_per_frame = s32SampleRate / adec_chn_attr.buf_size;
@@ -579,7 +688,12 @@ k_s32 ao_open(k_s32 s32SampleRate, k_s32 s32ChanNum,k_payload_type audio_dec_typ
         return K_FAILED;
     }
 
-    g_enc_frame_len = s32SampleRate * 2 * 2 / AUDIO_PERSEC_DIV_NUM / 2;
+    g_audio_rate = s32SampleRate;
+    g_audio_channels = s32ChanNum;
+    g_audio_bytes = 0;
+    g_audio_samples = 0;
+    g_audio_silence = audio_dec_type == K_PT_G711A ? 0xd5 : 0xff;
+    g_enc_frame_len = aio_dev_attr.kd_audio_attr.i2s_attr.point_num_per_frame * g_audio_channels;
     if (K_SUCCESS != _ao_vb_create_pool(g_enc_frame_len))
     {
         kd_sample_adec_unbind_ao(g_ao_dev,g_ao_chn,g_adec_hdl);
@@ -609,19 +723,92 @@ k_s32 ao_open(k_s32 s32SampleRate, k_s32 s32ChanNum,k_payload_type audio_dec_typ
     return K_SUCCESS;
 }
 
-k_s32 ao_play(k_u8*pdata,k_u32 len,k_u64 timestamp)
+void ao_set_ctrl_cb(ao_ctrl_fn cb)
 {
-    if ((int)len > g_enc_frame_len)
-    {
-        printf("ao_play data too large:%u max:%d\n", len, g_enc_frame_len);
-        return K_FAILED;
-    }
-    memcpy(g_audio_stream.stream, pdata, len);
+    g_ao_ctrl_cb = cb;
+}
+
+static k_s32 send_audio_period(void)
+{
+    k_u64 start_sample = g_audio_samples - g_audio_bytes / g_audio_channels;
     g_audio_stream.seq++;
-    g_audio_stream.time_stamp = timestamp;
-    g_audio_stream.len = len;
+    g_audio_stream.time_stamp = start_sample * 1000 / g_audio_rate;
+    g_audio_stream.len = g_audio_bytes;
+    g_audio_bytes = 0;
 
     return kd_mpi_adec_send_stream(g_adec_hdl,&g_audio_stream,K_TRUE);
+}
+
+static k_s32 queue_audio(const k_u8 *data, k_u64 samples)
+{
+    while (samples) {
+        if (g_ao_ctrl_cb) {
+            ao_ctrl_state_e st;
+            while ((st = g_ao_ctrl_cb()) == AO_CTRL_PAUSE)
+                usleep(5000);
+            if (st == AO_CTRL_ABORT)
+                return AO_PLAY_ABORTED;
+        }
+        k_u32 count = (g_enc_frame_len - g_audio_bytes) / g_audio_channels;
+        if (samples < count)
+            count = samples;
+        k_u32 bytes = count * g_audio_channels;
+        if (data) {
+            memcpy(g_audio_stream.stream + g_audio_bytes, data, bytes);
+            data += bytes;
+        } else {
+            memset(g_audio_stream.stream + g_audio_bytes, g_audio_silence, bytes);
+        }
+        g_audio_bytes += bytes;
+        g_audio_samples += count;
+        samples -= count;
+        if (g_audio_bytes == g_enc_frame_len && send_audio_period() != K_SUCCESS)
+            return K_FAILED;
+    }
+    return K_SUCCESS;
+}
+
+k_s32 ao_play(const k_u8 *data, k_u32 len, k_u64 pts_us)
+{
+    if (len % g_audio_channels || pts_us > (UINT64_MAX - 500000) / g_audio_rate)
+        return K_FAILED;
+    k_u64 sample = (pts_us * g_audio_rate + 500000) / 1000000;
+    k_u64 samples = len / g_audio_channels;
+
+    if (sample > g_audio_samples) {
+        k_u64 gap = sample - g_audio_samples;
+        if (gap > 2ULL * g_audio_rate) {
+            printf("audio PTS gap exceeds 2 seconds (%llu samples)\n",
+                   (unsigned long long)gap);
+            return K_FAILED;
+        }
+        k_s32 ret = queue_audio(NULL, gap);
+        if (ret != K_SUCCESS)
+            return ret;
+    } else if (sample < g_audio_samples) {
+        k_u64 overlap = g_audio_samples - sample;
+        if (overlap >= samples)
+            return K_SUCCESS;
+        data += overlap * g_audio_channels;
+        samples -= overlap;
+    }
+    return queue_audio(data, samples);
+}
+
+k_s32 ao_finish(k_u64 end_pts_us)
+{
+    if (end_pts_us > UINT64_MAX / g_audio_rate)
+        return K_FAILED;
+    k_u64 end = end_pts_us * g_audio_rate / 1000000;
+    k_u32 period = g_enc_frame_len / g_audio_channels;
+    if (end < g_audio_samples) {
+        end = g_audio_samples;
+    } else if (end - g_audio_samples > 2ULL * g_audio_rate) {
+        /* A long video-only tail should run on the presentation wall clock. */
+        end = g_audio_samples;
+    }
+    end += (period - end % period) % period;
+    return queue_audio(NULL, end - g_audio_samples);
 }
 
 static k_s32 kd_sample_ao_stop(k_u32 dev,k_u32 chn)
@@ -669,8 +856,27 @@ static k_s32 kd_sample_ao_stop(k_u32 dev,k_u32 chn)
     return ret;
 }
 
+k_s32 ao_reset(k_u64 target_pts_us)
+{
+    if (K_SUCCESS != kd_mpi_ao_disable_chn(g_ao_dev, g_ao_chn)) {
+        printf("ao_reset: disable chn failed\n");
+        return K_FAILED;
+    }
+    (void)kd_mpi_adec_clr_chn_buf(g_adec_hdl);
+    g_audio_bytes = 0;
+    g_audio_samples = (g_audio_rate && target_pts_us <= (UINT64_MAX - 500000) / g_audio_rate)
+                      ? (target_pts_us * g_audio_rate + 500000) / 1000000
+                      : 0;
+    if (K_SUCCESS != kd_mpi_ao_enable_chn(g_ao_dev, g_ao_chn)) {
+        printf("ao_reset: enable chn failed\n");
+        return K_FAILED;
+    }
+    return K_SUCCESS;
+}
+
 k_s32 ao_close()
 {
+    g_ao_ctrl_cb = NULL;
     if (K_SUCCESS !=kd_sample_ao_stop(g_ao_dev,g_ao_chn))
     {
         printf("kd_sample_ao_stop failed\n");

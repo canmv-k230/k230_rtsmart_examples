@@ -109,6 +109,34 @@ k_s32 kd_player_pause();
 k_s32 kd_player_resume();
 
 /**
+*   @brief  seek to an absolute timestamp in milliseconds
+*   @param[in] time_ms : target position in milliseconds
+*   @retval  0 success,others failed
+*/
+k_s32 kd_player_seek(k_u64 time_ms);
+
+/**
+*   @brief  seek forward (delta_ms > 0) or backward (delta_ms < 0) in milliseconds
+*   @param[in] delta_ms : signed offset in milliseconds
+*   @retval  0 success,others failed
+*/
+k_s32 kd_player_seek_relative(k_s64 delta_ms);
+
+/**
+*   @brief  set playback speed multiplier (1, 2, or 4)
+*   @param[in] speed_x : 1 = normal A/V sync, 2/4 = fast-forward
+*   @retval  0 success,others failed
+*/
+k_s32 kd_player_set_speed(k_u32 speed_x);
+
+/**
+*   @brief  get current playback progress in milliseconds
+*   @param[out] info : current and total playback time
+*   @retval  0 success,others failed
+*/
+k_s32 kd_player_get_progress(K_PLAYER_PROGRESS_INFO *info);
+
+/**
 *   @brief stop the stream playing, and release the resource
 *   @retval  0 success,others failed
 */

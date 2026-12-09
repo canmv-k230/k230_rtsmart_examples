@@ -273,12 +273,13 @@ static void sample_vicap_dump_frame(k_vicap_dev dev, k_vicap_chn chn, k_u32 *dum
     stride0 = dump_info.v_frame.stride[0];
     stride1 = dump_info.v_frame.stride[1];
 
-    printf("dump meta: %ux%u fmt=%d stride=[%u,%u,%u] phys=[0x%llx,0x%llx]\n",
+    printf("dump meta: %ux%u fmt=%d stride=[%u,%u,%u] phys=[0x%llx,0x%llx] frame=%u pts=%llu\n",
            w, h, (int)dump_info.v_frame.pixel_format,
            dump_info.v_frame.stride[0], dump_info.v_frame.stride[1],
            dump_info.v_frame.stride[2],
            (unsigned long long)dump_info.v_frame.phys_addr[0],
-           (unsigned long long)dump_info.v_frame.phys_addr[1]);
+           (unsigned long long)dump_info.v_frame.phys_addr[1],
+           dump_info.v_frame.time_ref, (unsigned long long)dump_info.v_frame.pts);
 
     if (dump_info.v_frame.pixel_format == PIXEL_FORMAT_YUV_SEMIPLANAR_420) {
         suffix = "yuv420sp";

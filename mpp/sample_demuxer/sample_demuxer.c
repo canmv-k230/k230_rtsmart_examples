@@ -72,11 +72,14 @@ int main(int argc, char *argv[]) {
 
     // Create mp4 instance
     KD_HANDLE mp4_demuxer = NULL;
+    FILE *video_file_fp = NULL;
+    FILE *audio_file_fp = NULL;
     k_mp4_config_s mp4_config;
     memset(&mp4_config, 0, sizeof(mp4_config));
     mp4_config.config_type = K_MP4_CONFIG_DEMUXER;
-    strcpy(mp4_config.demuxer_config.file_name, input_file);  // Use file path from command line
-    mp4_config.muxer_config.fmp4_flag = 0;
+    if (strlen(input_file) >= sizeof(mp4_config.demuxer_config.file_name))
+        return -1;
+    strcpy(mp4_config.demuxer_config.file_name, input_file);
 
     k_s32 ret = kd_mp4_create(&mp4_demuxer, &mp4_config);
     if (ret < 0) {
@@ -94,8 +97,6 @@ int main(int argc, char *argv[]) {
 
     printf("file_info: track_num: %d, duration: %lu.\n", file_info.track_num, file_info.duration);
 
-    FILE *video_file_fp = NULL;
-    FILE *audio_file_fp = NULL;
 
     for (int i = 0; i < file_info.track_num; i++) {
         k_mp4_track_info_s track_info;
@@ -148,17 +149,24 @@ int main(int argc, char *argv[]) {
         }
 
         if (frame_data.codec_id == K_MP4_CODEC_ID_H264 || frame_data.codec_id == K_MP4_CODEC_ID_H265) {
-            fwrite(frame_data.data, 1, frame_data.data_length, video_file_fp);
+            if (vframe_cnt == 0)
+                printf("first video pts_us: %llu\n", (unsigned long long)frame_data.time_stamp);
+            if (video_file_fp)
+                fwrite(frame_data.data, 1, frame_data.data_length, video_file_fp);
             vframe_cnt ++;
             if (vframe_cnt % 100 == 0)
                 printf("[%d]Writing video frame...\n",vframe_cnt); // Prompt for video frame writing
         } else if (frame_data.codec_id == K_MP4_CODEC_ID_G711A || frame_data.codec_id == K_MP4_CODEC_ID_G711U) {
-            fwrite(frame_data.data, 1, frame_data.data_length, audio_file_fp);
+            if (aframe_cnt == 0)
+                printf("first audio pts_us: %llu\n", (unsigned long long)frame_data.time_stamp);
+            if (audio_file_fp)
+                fwrite(frame_data.data, 1, frame_data.data_length, audio_file_fp);
             aframe_cnt ++;
             if (aframe_cnt % 100 == 0)
                 printf("[%d]Writing audio frame...\n",aframe_cnt);  // Prompt for audio frame writing
         }
     }
+    printf("demuxed packets: video=%d audio=%d\n", vframe_cnt, aframe_cnt);
 
 destroy_mp4:
     ret = kd_mp4_destroy(mp4_demuxer);

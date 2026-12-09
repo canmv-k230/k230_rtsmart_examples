@@ -6,6 +6,7 @@
 #include <thread>
 #include "rtsp_server.h"
 #include "media.h"
+#include "mpi_venc_api.h"
 
 using namespace std::chrono_literals;
 
@@ -40,7 +41,7 @@ int parse_config(int argc, char *argv[], KdMediaInputConfig &config,
         case 't': {
             std::string s = optarg;
             if (s == "h264") config.video_type = KdMediaVideoType::kVideoTypeH264;
-            else if (s == "h265") config.video_type = KdMediaVideoType::kVideoTypeH264;
+            else if (s == "h265") config.video_type = KdMediaVideoType::kVideoTypeH265;
             else Usage();
             break;
         }
@@ -84,9 +85,25 @@ int parse_config(int argc, char *argv[], KdMediaInputConfig &config,
     return 0;
 }
 
-class MyRtspServer : public IOnBackChannel, public IOnAEncData, public IOnVEncData {
+class MyRtspServer : public IOnBackChannel, public IOnClientEvent, public IOnAEncData, public IOnVEncData {
   public:
     MyRtspServer() {}
+
+    // IOnClientEvent
+    virtual void OnClientPlay(const std::string &session_name, unsigned client_session_id, size_t client_count) override {
+        (void)session_name;
+        (void)client_session_id;
+        (void)client_count;
+        if (started_) {
+            kd_mpi_venc_request_idr(0);
+        }
+    }
+
+    virtual void OnClientLeave(const std::string &session_name, unsigned client_session_id, size_t client_count) override {
+        (void)session_name;
+        (void)client_session_id;
+        (void)client_count;
+    }
 
     // IOnBackChannel
     virtual void OnBackChannelData(std::string &session_name, const uint8_t *data, size_t size, uint64_t timestamp) override {
@@ -137,7 +154,7 @@ class MyRtspServer : public IOnBackChannel, public IOnAEncData, public IOnVEncDa
             }
         }
 
-        if (rtsp_server_.Init(port, this) < 0) {
+        if (rtsp_server_.Init(port, this, this) < 0) {
             return -1;
         }
         // enable audio-track and backchannel-track
@@ -153,7 +170,7 @@ class MyRtspServer : public IOnBackChannel, public IOnAEncData, public IOnVEncDa
                 return -1;
             }
         }
-        if (rtsp_server_.CreateSession(stream_url, session_attr) < 0)  return -1;
+        if (rtsp_server_.CreateTimedSession(stream_url, session_attr) < 0)  return -1;
         stream_url_ = stream_url;
 
         if (media_.Init(config, lane_pref) < 0) return -1;

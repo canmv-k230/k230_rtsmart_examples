@@ -27,7 +27,7 @@ class MyRtspClient : public IOnBackChannel, public IOnAudioData, public IOnVideo
     virtual void OnAEncData(k_u32 chn_id, k_u8*pdata,size_t size,k_u64 time_stamp) override {
         // std::cout << "OnAEncData -- size  = " << stream_data->len << ", timestamp = " << stream_data->time_stamp << std::endl;
         if (started_) {
-            rtsp_client_.SendAudioData((const uint8_t*)pdata, size, time_stamp);
+            rtsp_client_.SendAudioDataUs((const uint8_t*)pdata, size, time_stamp);
         }
     }
     // IOnAudioData, received from the server
@@ -85,7 +85,7 @@ class MyRtspClient : public IOnBackChannel, public IOnAudioData, public IOnVideo
         g_exit_flag.store(true);
     }
 
-    int Init() {
+    int Init(bool avsync) {
         RtspClientInitParam param;
         param.on_video_data = this;
         param.on_audio_data = this;
@@ -93,6 +93,7 @@ class MyRtspClient : public IOnBackChannel, public IOnAudioData, public IOnVideo
         param.on_event = this;
         if (rtsp_client_.Init(param) < 0) return -1;
         if (media_.Init() < 0) return -1;
+        if (media_.SetPlaybackAvSync(avsync) < 0) return -1;
         if (media_.CreateAiAEnc(this) < 0) return -1;
         if (media_.CreateADecAo() < 0) return -1;
         return 0;
@@ -140,7 +141,7 @@ int main(int argc, char *argv[]) {
     g_exit_flag.store(false);
 
     if (argc < 2) {
-        printf("Usage: ./sample_rtspclient <rtsp_url> <out_type>\n");
+        printf("Usage: ./sample_rtspclient <rtsp_url> <out_type> [--avsync]\n");
         printf("        out_type: vo connector type, run `list_connector` to see the supported types\n");
         return 0;
     }
@@ -151,7 +152,8 @@ int main(int argc, char *argv[]) {
     }
 
     MyRtspClient *client = new MyRtspClient();
-    if (!client || client->Init() < 0) {
+    bool avsync = argc > 3 && std::string(argv[3]) == "--avsync";
+    if (!client || client->Init(avsync) < 0) {
         std::cout << "KdRtspClient Init failed." << std::endl;
         return -1;
     }

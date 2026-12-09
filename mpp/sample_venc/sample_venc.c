@@ -33,6 +33,7 @@
 #include <sys/stat.h>
 #include <fcntl.h>
 #include <signal.h>
+#include <sys/select.h>
 
 #include "k_module.h"
 #include "k_sensor_comm.h"
@@ -127,7 +128,7 @@ typedef struct
     k_bool osd_enable;
     osd_conf_t *osd_conf;
     k_vb_blk_handle osd_blk_handle;
-    k_bool ch_done;
+    volatile k_bool ch_done;
 } venc_conf_t;
 
 static char out_filename[50] = {"\0"};
@@ -139,6 +140,7 @@ static k_u32 enc_width=1280;
 static k_u32 enc_height=720;
 static k_u32 venc_attach_pool_id = 0;
 static k_u32 osd_attach_pool_id = 0;
+static k_u32 g_max_output_frames = 0;
 static volatile k_bool g_venc_output_stop = K_FALSE;
 
 static inline void CHECK_RET(k_s32 ret, const char *func, const int line)
@@ -286,17 +288,59 @@ static k_s32 sample_vb_exit(void)
     return ret;
 }
 
+typedef struct
+{
+    k_u32 ch_id;
+    int out_frames;
+    k_u64 total_len;
+    k_u64 first_pts_us;
+    k_u64 last_pts_us;
+    k_bool have_pts;
+    k_u32 non_monotonic_pts;
+} venc_output_stats_t;
+
+static void venc_record_and_write_pack(const k_venc_pack *pack, venc_output_stats_t *stats)
+{
+    if (g_max_output_frames > 0 && (k_u32)stats->out_frames >= g_max_output_frames)
+        return;
+
+    if (pack->type != K_VENC_HEADER)
+    {
+        k_u64 pts = pack->pts;
+        if (!stats->have_pts) {
+            stats->first_pts_us = pts;
+            stats->last_pts_us = pts;
+            stats->have_pts = K_TRUE;
+            printf("venc ch %u first frame pts_us=%llu\n",
+                   stats->ch_id, (unsigned long long)pts);
+        } else {
+            if (pts < stats->last_pts_us)
+                stats->non_monotonic_pts++;
+            stats->last_pts_us = pts;
+        }
+        stats->out_frames++;
+    }
+
+    k_u8 *pData = (k_u8 *)kd_mpi_sys_mmap(pack->phys_addr, pack->len);
+    if (pData) {
+        if (output_file)
+            fwrite(pData, 1, pack->len, output_file);
+        kd_mpi_sys_munmap(pData, pack->len);
+    }
+
+    stats->total_len += pack->len;
+}
+
 static void *output_thread(void *arg)
 {
     k_venc_stream output;
-    int out_cnt, out_frames;
     k_s32 ret;
-    int i;
-    k_u64 total_len = 0;
+    k_u32 i;
     output_info *info = (output_info *)arg;
+    venc_output_stats_t stats;
 
-    out_cnt = 0;
-    out_frames = 0;
+    memset(&stats, 0, sizeof(stats));
+    stats.ch_id = info->ch_id;
 
     while (!g_venc_output_stop)
     {
@@ -311,6 +355,10 @@ static void *output_thread(void *arg)
             output.pack_cnt = 1;
 
         output.pack = malloc(sizeof(k_venc_pack) * output.pack_cnt);
+        if (!output.pack) {
+            usleep(10000);
+            continue;
+        }
 
         ret = kd_mpi_venc_get_stream(info->ch_id, &output, 1000);
         if(ret)
@@ -319,29 +367,18 @@ static void *output_thread(void *arg)
             continue;
         }
 
-        out_cnt += output.pack_cnt;
         for (i = 0; i < output.pack_cnt; i++)
-        {
-            if (output.pack[i].type != K_VENC_HEADER)
-            {
-                out_frames++;
-            }
-
-            k_u8 *pData;
-            pData = (k_u8 *)kd_mpi_sys_mmap(output.pack[i].phys_addr, output.pack[i].len);
-            if (output_file)
-                fwrite(pData, 1, output.pack[i].len, output_file);
-
-            kd_mpi_sys_munmap(pData, output.pack[i].len);
-
-            total_len += output.pack[i].len;
-        }
+            venc_record_and_write_pack(&output.pack[i], &stats);
 
         ret = kd_mpi_venc_release_stream(info->ch_id, &output);
         CHECK_RET(ret, __func__, __LINE__);
 
         free(output.pack);
 
+        if (g_max_output_frames > 0 && (k_u32)stats.out_frames >= g_max_output_frames) {
+            g_venc_output_stop = K_TRUE;
+            break;
+        }
     }
 
     /* drain: take all remaining encoded data before exit */
@@ -356,6 +393,8 @@ static void *output_thread(void *arg)
 
         output.pack_cnt = status.cur_packs;
         output.pack = malloc(sizeof(k_venc_pack) * output.pack_cnt);
+        if (!output.pack)
+            break;
 
         ret = kd_mpi_venc_get_stream(info->ch_id, &output, 500);
         if (ret)
@@ -365,19 +404,7 @@ static void *output_thread(void *arg)
         }
 
         for (i = 0; i < output.pack_cnt; i++)
-        {
-            if (output.pack[i].type != K_VENC_HEADER)
-                out_frames++;
-
-            k_u8 *pData;
-            pData = (k_u8 *)kd_mpi_sys_mmap(output.pack[i].phys_addr, output.pack[i].len);
-            if (output_file)
-                fwrite(pData, 1, output.pack[i].len, output_file);
-
-            kd_mpi_sys_munmap(pData, output.pack[i].len);
-
-            total_len += output.pack[i].len;
-        }
+            venc_record_and_write_pack(&output.pack[i], &stats);
 
         ret = kd_mpi_venc_release_stream(info->ch_id, &output);
         CHECK_RET(ret, __func__, __LINE__);
@@ -390,9 +417,16 @@ static void *output_thread(void *arg)
         fclose(output_file);
         output_file = NULL;
     }
-        
+
+    if (stats.have_pts) {
+        k_u64 avg_us = (stats.out_frames > 1 && stats.last_pts_us >= stats.first_pts_us)
+                       ? (stats.last_pts_us - stats.first_pts_us) / (k_u64)(stats.out_frames - 1) : 0;
+        printf("venc ch %u PTS summary: frames=%d first_pts_us=%llu last_pts_us=%llu avg_interval_us=%llu non_monotonic=%u\n",
+               info->ch_id, stats.out_frames, (unsigned long long)stats.first_pts_us,
+               (unsigned long long)stats.last_pts_us, (unsigned long long)avg_us, stats.non_monotonic_pts);
+    }
     venc_debug("%s>done, ch %d: out_frames %d, size %llu bits\n", __func__,
-        info->ch_id, out_frames, (unsigned long long)(total_len * 8));
+        info->ch_id, stats.out_frames, (unsigned long long)(stats.total_len * 8));
     return arg;
 }
 
@@ -510,8 +544,12 @@ static k_s32 prepare_osd(osd_conf_t *osd_conf, k_vb_blk_handle *osd_blk_handle)
 
 k_s32 sample_exit(venc_conf_t *venc_conf)
 {
+    static volatile k_bool exiting = K_FALSE;
     int ch = 0;
     int ret = 0;
+
+    if (__atomic_exchange_n(&exiting, K_TRUE, __ATOMIC_ACQ_REL))
+        return K_SUCCESS;
 
     printf("%s>g_venc_sample_status = %d\n", __FUNCTION__, g_venc_sample_status);
 
@@ -584,11 +622,23 @@ k_s32 sample_exit(venc_conf_t *venc_conf)
 static void *exit_app(void *arg)
 {
     venc_conf_t *venc_conf = (venc_conf_t *)arg;
-    while (getchar() != 'q')
+    while (!venc_conf->ch_done)
     {
-        usleep(10000);
+        fd_set rfds;
+        struct timeval tv = { .tv_sec = 0, .tv_usec = 100000 };
+        FD_ZERO(&rfds);
+        FD_SET(STDIN_FILENO, &rfds);
+        if (select(STDIN_FILENO + 1, &rfds, NULL, NULL, &tv) > 0 &&
+            FD_ISSET(STDIN_FILENO, &rfds))
+        {
+            char key = 0;
+            if (read(STDIN_FILENO, &key, 1) == 1 && key == 'q')
+            {
+                sample_exit(venc_conf);
+                break;
+            }
+        }
     }
-    sample_exit(venc_conf);
     return K_SUCCESS;
 }
 
@@ -654,6 +704,10 @@ k_s32 sample_venc_h265(k_vicap_sensor_type sensor_type)
     printf("press 'q' to exit application!!\n");
     while (!g_venc_conf.ch_done)
     {
+        if (g_max_output_frames > 0 && g_venc_output_stop) {
+            sample_exit(&g_venc_conf);
+            break;
+        }
         usleep(10000);
     }
 
@@ -663,7 +717,6 @@ k_s32 sample_venc_h265(k_vicap_sensor_type sensor_type)
 k_s32 sample_venc_jpeg(k_vicap_sensor_type sensor_type)
 {
     int chnum = 1;
-    k_u32 venc_attach_pool_id = 0;
     int ch = 0;
     k_u32 output_frames = 10;
     int width       = enc_width;
@@ -721,6 +774,10 @@ k_s32 sample_venc_jpeg(k_vicap_sensor_type sensor_type)
     printf("press 'q' to exit application!!\n");
     while (!g_venc_conf.ch_done)
     {
+        if (g_max_output_frames > 0 && g_venc_output_stop) {
+            sample_exit(&g_venc_conf);
+            break;
+        }
         usleep(10000);
     }
 
@@ -730,7 +787,6 @@ k_s32 sample_venc_jpeg(k_vicap_sensor_type sensor_type)
 k_s32 sample_venc_osd_h264(k_vicap_sensor_type sensor_type)
 {
     int chnum = 1;
-    k_u32 venc_attach_pool_id = 0;
     int ch = 0;
     k_u32 output_frames = 10;
     k_u32 bitrate   = 4000;   //kbps
@@ -836,6 +892,10 @@ k_s32 sample_venc_osd_h264(k_vicap_sensor_type sensor_type)
     printf("press 'q' to exit application!!\n");
     while (!g_venc_conf.ch_done)
     {
+        if (g_max_output_frames > 0 && g_venc_output_stop) {
+            sample_exit(&g_venc_conf);
+            break;
+        }
         usleep(10000);
     }
 
@@ -845,7 +905,6 @@ k_s32 sample_venc_osd_h264(k_vicap_sensor_type sensor_type)
 k_s32 sample_venc_osd_border_h265(k_vicap_sensor_type sensor_type)
 {
     int chnum = 1;
-    k_u32 venc_attach_pool_id = 0;
     int ch = 0;
     k_u32 output_frames = 10;
     k_u32 bitrate   = 4000;   //kbps
@@ -969,6 +1028,10 @@ k_s32 sample_venc_osd_border_h265(k_vicap_sensor_type sensor_type)
     printf("press 'q' to exit application!!\n");
     while (!g_venc_conf.ch_done)
     {
+        if (g_max_output_frames > 0 && g_venc_output_stop) {
+            sample_exit(&g_venc_conf);
+            break;
+        }
         usleep(10000);
     }
 
@@ -977,9 +1040,10 @@ k_s32 sample_venc_osd_border_h265(k_vicap_sensor_type sensor_type)
 
 void sample_venc_usage(char *sPrgNm)
 {
-    printf("Usage : %s [index] -o [filename] -c [0|1|2] -L [2|4]\n", sPrgNm);
+    printf("Usage : %s [index] -o [filename] -c [0|1|2] -L [2|4] -n [frames]\n", sPrgNm);
     printf("-c selects the CSI device (default: board configuration).\n");
     printf("-L selects the MIPI lane preference (default: ANY).\n");
+    printf("-n stops automatically after encoding N frames (default: 0, press 'q' to quit).\n");
     printf("index:\n");
     printf("\t  0) H.265e.\n");
     printf("\t  1) JPEG encode.\n");
@@ -1078,6 +1142,19 @@ int main(int argc, char *argv[])
         {
             enc_height = atoi(argv[i + 1]);
         }
+        else if(strcmp(argv[i], "-n") == 0)
+        {
+            if (i + 1 >= argc) {
+                printf("ERROR: -n requires a positive frame count\n");
+                return K_FAILED;
+            }
+            int frames = atoi(argv[++i]);
+            if (frames <= 0) {
+                printf("ERROR: -n must be > 0\n");
+                return K_FAILED;
+            }
+            g_max_output_frames = (k_u32)frames;
+        }
         else if(strcmp(argv[i], "-L") == 0)
         {
             if (i + 1 >= argc) {
@@ -1122,8 +1199,13 @@ int main(int argc, char *argv[])
     default:
         printf("the index is invaild!\n");
         sample_venc_usage(argv[0]);
+        g_venc_conf.ch_done = K_TRUE;
+        pthread_join(exit_thread_handle, NULL);
         return K_FAILED;
     }
+
+    g_venc_conf.ch_done = K_TRUE;
+    pthread_join(exit_thread_handle, NULL);
 
     if (K_SUCCESS == ret)
     {

@@ -59,7 +59,10 @@ static k_s32 sample_vo_init(sample_vo_info* vo_info)
     k_s32 ret;
     k_gdma_rotation_e rotate = vo_info->ratation_90 ? GDMA_ROTATE_DEGREE_90 : GDMA_ROTATE_DEGREE_0;
 
-    ret = kd_display_init(vo_info->type, 0, 0, rotate);
+    if (vo_info->type == VIRTUAL_DISPLAY_DEVICE)
+        ret = kd_display_init(vo_info->type, vo_info->width, vo_info->height, rotate, 60);
+    else
+        ret = kd_display_init(vo_info->type, 0, 0, rotate);
     if (ret != K_SUCCESS) {
         printf("kd_display_init failed, ret=%d\n", ret);
         return ret;

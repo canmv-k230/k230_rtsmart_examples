@@ -22,23 +22,28 @@ static void sigHandler(int sig_no) {
 }
 
 static void Usage() {
-    std::cout << "Usage: ./sample_rtsppusher.elf [-w <width>] [-h <height>] [-b <bitrate_kbps>] [-o <rtspurl>] [-L <2|4>]" << std::endl;
+    std::cout << "Usage: ./sample_rtsppusher.elf [-w <width>] [-h <height>] [-b <bitrate_kbps>] [-o <rtspurl>] [-a] [-L <2|4>]" << std::endl;
     std::cout << "-w: the video encoder width, default 1280" << std::endl;
     std::cout << "-h: the video encoder height, default 720" << std::endl;
     std::cout << "-b: the video encoder bitrate(kbps), default 2000" << std::endl;
     std::cout << "-o: the RTSP server URL to push stream (required), e.g. rtsp://ip:554/live/stream" << std::endl;
+    std::cout << "-a: enable G.711u audio track on shared STC timeline" << std::endl;
     std::cout << "-L: MIPI lane preference (2/4), default ANY" << std::endl;
     exit(-1);
 }
 
 int parse_config(int argc, char *argv[], KdMediaInputConfig &config,
-                 k_vicap_mipi_lane_pref &lane_pref) {
+                 k_vicap_mipi_lane_pref &lane_pref, bool &with_audio) {
     int result;
     opterr = 0;
-    while ((result = getopt(argc, argv, "Hw:h:b:o:L:")) != -1) {
+    while ((result = getopt(argc, argv, "Hw:h:b:o:aL:")) != -1) {
         switch(result) {
         case 'H' : {
             Usage(); break;
+        }
+        case 'a': {
+            with_audio = true;
+            break;
         }
         case 'w': {
             int n = atoi(optarg);
@@ -78,46 +83,37 @@ int parse_config(int argc, char *argv[], KdMediaInputConfig &config,
     return 0;
 }
 
-static long long get_timestamp_ticket() {
-    struct timeval tv;
-    gettimeofday(&tv, NULL);
-    long long time_ticket = (long long)(tv.tv_sec) * 1000000 + tv.tv_usec; // 微妙
-    return time_ticket;
-}
-
 class MyRtspServer : public IOnAEncData, public IOnVEncData {
   public:
     MyRtspServer() {}
 
     // IOnAEncData
     virtual void OnAEncData(k_u32 chn_id, k_u8*pdata,size_t size,k_u64 time_stamp) override {
-        // printf("===========OnAEncData chn_id:%d,size:%d\n",chn_id,size);
-        // return ;
-        if (started_) {
-            //rtsp_server_.SendAudioData(stream_url_, (const uint8_t*)pdata, size, time_stamp);
+        (void)chn_id;
+        if (started_ && with_audio_ && pusher_opened_) {
+            if (rtsp_pusher_.PushAudioData((const uint8_t*)pdata, size, time_stamp) == 0 &&
+                !have_audio_pts_) {
+                printf("rtsp_pusher first audio pts_us: %llu\n", (unsigned long long)time_stamp);
+                have_audio_pts_ = true;
+            }
         }
     }
 
     // IOnVEncData
     virtual void OnVEncData(k_u32 chn_id, void *data, size_t size, k_venc_pack_type type,uint64_t timestamp) override {
+        (void)chn_id;
         if (started_) {
-            if (0 == timestamp_video_)
-            {
-                timestamp_video_ = get_timestamp_ticket();
-            }
             // Pass SPS/PPS header from MPP hardware encoder to rtsp_pusher,
             // then open the pusher (if not already) so SPS/PPS is available for SDP.
             if (type == K_VENC_HEADER)
             {
-                rtsp_pusher_.PushVideoHeader((const uint8_t*)data, size);
-                if (!pusher_opened_)
-                {
-                    rtsp_pusher_.Open();
+                if (rtsp_pusher_.PushVideoHeader((const uint8_t*)data, size) == 0)
+                    have_video_header_ = true;
+                if (!pusher_opened_ && rtsp_pusher_.Open() == 0)
                     pusher_opened_ = true;
-                }
                 return;
             }
-            if (type == K_VENC_I_FRAME)
+            if (type == K_VENC_I_FRAME && size > 4)
             {
                 char nalu_type = ((char*)data)[4];
                 if ((nalu_type & 0x1f) == 5)
@@ -129,11 +125,22 @@ class MyRtspServer : public IOnAEncData, public IOnVEncData {
                     type = K_VENC_P_FRAME;
                 }
             }
-            rtsp_pusher_.PushVideoData((uint8_t*)data,size,type == K_VENC_I_FRAME,get_timestamp_ticket() - timestamp_video_);
+            if (!pusher_opened_) {
+                if (type == K_VENC_I_FRAME && have_video_header_ && rtsp_pusher_.Open() == 0)
+                    pusher_opened_ = true;
+                else
+                    return;
+            }
+            if (rtsp_pusher_.PushVideoData((uint8_t*)data, size, type == K_VENC_I_FRAME, timestamp) == 0 &&
+                !have_video_pts_) {
+                printf("rtsp_pusher first video pts_us: %llu\n", (unsigned long long)timestamp);
+                have_video_pts_ = true;
+            }
         }
     }
 
-    int Init(KdMediaInputConfig &config, k_vicap_mipi_lane_pref lane_pref) {
+    int Init(KdMediaInputConfig &config, k_vicap_mipi_lane_pref lane_pref, bool with_audio) {
+        with_audio_ = with_audio;
         if(SENSOR_TYPE_MAX == config.sensor_type) {
             if (0 != media_.DetectSensor(&config.sensor_type, lane_pref))
             {
@@ -154,7 +161,9 @@ class MyRtspServer : public IOnAEncData, public IOnVEncData {
         pusher_param.video_width = config.venc_width;
         pusher_param.video_height = config.venc_height;
 
-        rtsp_pusher_.Init(pusher_param);
+        int ret = with_audio_ ? rtsp_pusher_.InitWithAudio(pusher_param)
+                              : rtsp_pusher_.Init(pusher_param);
+        if (ret != 0) return -1;
         return 0;
     }
     int DeInit() {
@@ -180,11 +189,14 @@ class MyRtspServer : public IOnAEncData, public IOnVEncData {
     }
     int Stop() {
         if (!started_) return 0;
-        rtsp_pusher_.Close();
-        pusher_opened_ = false;
         started_ = false;
+        pusher_opened_ = false;
+        have_video_header_ = false;
+        have_audio_pts_ = false;
+        have_video_pts_ = false;
         media_.StopVcapVEnc();
         media_.StopAiAEnc();
+        rtsp_pusher_.Close();
         return 0;
     }
 
@@ -195,10 +207,13 @@ class MyRtspServer : public IOnAEncData, public IOnVEncData {
     std::string stream_url_;
     std::atomic<bool> started_{false};
     std::atomic<bool> pusher_opened_{false};
+    std::atomic<bool> have_video_header_{false};
+    bool with_audio_{false};
+    std::atomic<bool> have_audio_pts_{false};
+    std::atomic<bool> have_video_pts_{false};
     uint8_t g711_buffer_backchannel[320];
     size_t backchannel_data_size = 0;
     uint64_t timestamp_backchanel;
-    uint64_t timestamp_video_ = 0;
 };
 
 int main(int argc, char *argv[]) {
@@ -209,15 +224,16 @@ int main(int argc, char *argv[]) {
 
     KdMediaInputConfig config;
     k_vicap_mipi_lane_pref lane_pref = VICAP_MIPI_LANE_PREF_ANY;
+    bool with_audio = false;
     config.video_type = KdMediaVideoType::kVideoTypeH264;
-    parse_config(argc, argv, config, lane_pref);
+    parse_config(argc, argv, config, lane_pref, with_audio);
     if (g_rtsp_url.empty()){
         Usage();
         return 0;
     }
 
     MyRtspServer *server = new MyRtspServer();
-    if (!server || server->Init(config, lane_pref) < 0) {
+    if (!server || server->Init(config, lane_pref, with_audio) < 0) {
         std::cout << "KdRtspServer Init failed." << std::endl;
         return -1;
     }
