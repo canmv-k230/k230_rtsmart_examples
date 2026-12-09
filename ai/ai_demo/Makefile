@@ -60,31 +60,40 @@ dir-$(CONFIG_RTSMART_AI_EXAMPLES_YOLOP_LANE_SEG) += yolop_lane_seg
 # Add directories to the build system
 dirs := $(sort $(dir-y))
 
-.PHONY: all clean
+.PHONY: all clean $(dirs)
 
 # Default build arguments
 BUILD_DIR ?= build
 BUILD_OUT ?= k230_bin
 
-# Default target
-all:
-	@rm -rf $(RTT_AI_EXAMPLES_AI_DEMO_ELF_INSTALL_PATH)/*
+# Each app is its own target so `make -jN` builds apps concurrently.
+all: $(dirs)
+	@echo "Make AI Demo samples done."
 
 ifeq ($(CONFIG_RTSMART_AI_EXAMPLES_ENABLE_AI_DEMO),y)
-	@rm -rf $(BUILD_OUT)
-	@mkdir -p $(RTT_AI_EXAMPLES_AI_DEMO_ELF_INSTALL_PATH)
+# Clean output dirs once, before any app target runs.
+$(dirs): | prepare
+prepare:
+	@rm -rf $(RTT_AI_EXAMPLES_AI_DEMO_ELF_INSTALL_PATH)/* $(BUILD_OUT)
+	@mkdir -p $(RTT_AI_EXAMPLES_AI_DEMO_ELF_INSTALL_PATH) $(BUILD_OUT)
+.PHONY: prepare
 
-	@$(foreach dir,$(dirs), \
-		echo "Building in directory: $(dir)"; \
-		./build_app.sh $(dir) || exit $$?;\
-		if [ -d $(BUILD_OUT) ]; then \
-			echo "Copying $(BUILD_OUT) to $(RTT_AI_EXAMPLES_AI_DEMO_ELF_INSTALL_PATH)"; \
-			cp -r $(BUILD_OUT)/* $(RTT_AI_EXAMPLES_AI_DEMO_ELF_INSTALL_PATH); \
-		else \
-			echo "No build output found in $(dir)/$(BUILD_OUT), skipping copy."; \
-		fi;)
+$(dirs):
+	@echo "Building in directory: $@"
+	@./build_app.sh $@
+	@if [ -d $(BUILD_OUT)/$@ ]; then \
+		cp -r $(BUILD_OUT)/$@ $(RTT_AI_EXAMPLES_AI_DEMO_ELF_INSTALL_PATH)/; \
+	else \
+		echo "No build output found in $(BUILD_OUT)/$@, skipping copy."; \
+	fi
+else
+$(dirs):
+	@:
+all: cleanout
+cleanout:
+	@rm -rf $(RTT_AI_EXAMPLES_AI_DEMO_ELF_INSTALL_PATH)/*
+.PHONY: cleanout
 endif
-	@echo "Make AI Demo samples done."
 
 clean:
 	@rm -rf $(RTT_AI_EXAMPLES_AI_DEMO_ELF_INSTALL_PATH)/*

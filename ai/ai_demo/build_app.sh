@@ -1,5 +1,8 @@
 #!/bin/bash
 
+# fail fast: any failing command aborts the script with a non-zero status
+set -eo pipefail
+
 # Get the full path of this script
 SCRIPT=$(realpath -s "$0")
 SCRIPTPATH=$(dirname "$SCRIPT")
@@ -17,11 +20,16 @@ export OPENCV_SRC_DIR="${SDK_RTSMART_SRC_DIR}/libs/opencv/"
 # set cross build toolchain
 export PATH=$PATH:~/.kendryte/k230_toolchains/riscv64-linux-musleabi_for_x86_64-pc-linux-gnu/bin
 
-rm -rf k230_bin
-
+# NOTE: k230_bin is cleaned once by the top-level Makefile (parallel-safe)
 # assemble all test cases
 k230_bin=`pwd`/k230_bin
 mkdir -p ${k230_bin}
+
+# use ccache when available (shared common_files get recompiled per app)
+CCACHE_ARGS=""
+if command -v ccache >/dev/null 2>&1; then
+    CCACHE_ARGS="-DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache"
+fi
 build_out=`pwd`/build
 mkdir -p ${build_out}
 
@@ -62,17 +70,18 @@ for subdir in $(ls -d */); do
                         -DCMAKE_BUILD_TYPE=Release \
                         -DCMAKE_INSTALL_PREFIX="${build_dir}" \
                         -DCMAKE_TOOLCHAIN_FILE="${SCRIPTPATH}/cmake/Riscv64.cmake" \
+                        ${CCACHE_ARGS} \
                         -D${subdir_name}=ON \
                         "${SCRIPTPATH}"
                 fi
 
-                # 增量编译
-                if make -C "${build_dir}" -j; then
-                        make -C "${build_dir}" install
-                        echo "******************$subdir_name 编译完成******************"
-                else
-                        echo "******************$subdir_name 编译失败******************"
+                # 增量编译 (job count is bounded; parallelism comes from the outer make)
+                if ! make -C "${build_dir}" -j${APP_JOBS:-4}; then
+                        echo "******************$subdir_name 编译失败******************" >&2
+                        exit 1
                 fi
+                make -C "${build_dir}" install
+                echo "******************$subdir_name 编译完成******************"
 
                 popd
                 set +x
