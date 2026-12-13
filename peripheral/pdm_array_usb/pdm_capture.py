@@ -55,6 +55,15 @@ WINDOWS_RX_BUFFER = 16 << 20    # usbser.sys receive buffer; see open_port().
 # capture ended is an empty command line, which the capturer ignores.
 STOP = b"\n"
 RESEND_WAITING = 64             # Resend lines in flight during a stream, at most.
+# Resend lines per lost range during a stream: USB can damage the resent
+# copy too, and after the stream the history ring (about 1 s) has moved on.
+RESEND_TRIES = 3
+WAV_WRITE = 1 << 20             # Bytes per write of a WAV file (see write_wavs).
+# Once a stream's 'E' is in, a link this long quiet means the resend answers
+# still awaited were lost to USB (an 'R' can be); recover() asks again. The
+# K230 answers a resend about 0.1 s after its 'E'. Waiting the full idle
+# timeout here held Stop for 5 s.
+END_QUIET = 0.5
 # Per capturer: sustained 'D' bytes per second and snapshot RAM, used until
 # the capturer's own 'info' reply (link_bytes_per_s, ram_bytes) says.
 CAPTURERS = {"K230": (24_000_000, 16 << 20)}  # 75% of 32 MB/s measured; default --ram-mb.
@@ -400,25 +409,70 @@ def write_wav(capture, path, start=None, stop=None, positions=None):
     """Write frames [start, stop) of the selected mics at `positions` (indexes
     into capture.channels; default all) as one PCM WAV file. Samples keep the
     capture's width; missing frames are silence."""
+    write_wavs(capture, [(path, positions)], start, stop)
+
+
+def write_wavs(capture, outputs, start=None, stop=None, progress=None):
+    """Write frames [start, stop) as one PCM WAV file for each (path,
+    positions) in `outputs`, as write_wav does; the frames are gathered once
+    for them all. `progress(files written, files)` runs after each file.
+
+    Files go out WAV_WRITE bytes at a time: on Windows, one 108 MB write to
+    \\\\wsl.localhost took 18 s, in 1 MB writes 0.6 s (the close after
+    either took 9 s more there). Closing a file there took 0.75 s even at
+    3.4 MB but closes overlap, so each runs on a thread of its own: 32 mics
+    took 3.5 s instead of 25. They have all closed when this returns."""
     first, end = capture.span()
     start = first if start is None else start
     stop = end if stop is None else stop
     data = capture.interleaved(start, stop)
     count = len(capture.channels)
     width = capture.sample_bytes
-    if positions is not None and list(positions) != list(range(count)):
-        row = count * width
-        picked = bytearray((stop - start) * len(positions) * width)
-        out_row = len(positions) * width
-        for slot, position in enumerate(positions):
-            for byte in range(width):
-                picked[slot * width + byte::out_row] = data[position * width + byte::row]
-        data, count = picked, len(positions)
-    with wave.open(path, "wb") as out:
-        out.setnchannels(count)
-        out.setsampwidth(width)
-        out.setframerate(capture.rate_hz)
-        out.writeframes(bytes(data))
+    row = count * width
+    closers, errors = [], []
+
+    def close(f):
+        try:
+            f.close()
+        except OSError as error:
+            errors.append(error)
+
+    try:
+        for done, (path, positions) in enumerate(outputs, 1):
+            samples, channels = data, count
+            if positions is not None and list(positions) != list(range(count)):
+                channels = len(positions)
+                out_row = channels * width
+                samples = bytearray((stop - start) * out_row)
+                for slot, position in enumerate(positions):
+                    for byte in range(width):
+                        samples[slot * width + byte::out_row] = data[position * width + byte::row]
+            frame = channels * width
+            step = max(1, WAV_WRITE // frame) * frame  # Whole frames: wave counts them per write.
+            f = open(path, "wb")
+            try:
+                with memoryview(samples) as view, wave.open(f, "wb") as out:
+                    out.setnchannels(channels)
+                    out.setsampwidth(width)
+                    out.setframerate(capture.rate_hz)
+                    out.setnframes(len(samples) // frame)
+                    for at in range(0, len(samples), step):
+                        out.writeframesraw(view[at:at + step])
+                # The header is patched and every byte flushed; wave leaves
+                # a file it was handed open.
+            except BaseException:
+                f.close()
+                raise
+            closer = threading.Thread(target=close, args=(f,), name="wav-close")
+            closer.start()
+            closers.append(closer)
+            if progress:
+                progress(done, len(outputs))
+    finally:
+        for closer in closers:
+            closer.join()
+    if errors:
+        raise errors[0]
 
 
 def parse_mics(text, mic_count=32):
@@ -805,16 +859,19 @@ class Resender:
     frame index, becomes a 'resend first=N frames=M' line at once; the
     capturer answers from its history ring of frames sent. A jump can also
     be frames the FPGA dropped, which the capturer never had: it then sends
-    none. Each line is answered once, in order: by 'R' while the capture
-    runs, or by an 'E' with stop "resent" if the line reached the capturer
-    after the capture ended. Lines go out only until the host asks the
-    capture to stop (the capturer drops what follows a stop byte), and at
-    most RESEND_WAITING at a time; recover() asks for anything left."""
+    none. A resent packet that arrives damaged too is asked for again, up to
+    RESEND_TRIES lines for its first index. Each line is answered once, in
+    order: by 'R' while the capture runs, or by an 'E' with stop "resent"
+    if the line reached the capturer after the capture ended. Lines go out
+    only until the host asks the capture to stop (the capturer drops what
+    follows a stop byte), and at most RESEND_WAITING at a time; recover()
+    asks for anything left."""
 
     def __init__(self, link):
         self.link = link
         self.next = 0          # Index after the newest live frame.
         self.waiting = []      # First index of each line not answered yet.
+        self.tries = {}        # Lines sent, by first index.
         self.asking = True
         self.asked = 0
 
@@ -823,15 +880,20 @@ class Resender:
             return
         self.link.write(b"resend first=%d frames=%d\n" % (first, count))
         self.waiting.append(first)
+        self.tries[first] = self.tries.get(first, 0) + 1
         self.asked += 1
 
     def arrived(self, runs, damaged):
         """The (first, count) of 'D' packets just read intact, and of those
         that were damaged. Live frames come from self.next on; resent ones
-        lie below it."""
+        lie below it. Its 'R' has often been read by the time a damaged
+        resent packet shows, so it is asked for again whatever `waiting`
+        holds."""
         damaged = set(damaged)
         for first, count in sorted(set(runs) | damaged):
             if first < self.next:
+                if (first, count) in damaged and self.tries.get(first, 0) < RESEND_TRIES:
+                    self.ask(first, count)
                 continue  # Resent, or asked for already.
             if first > self.next:
                 self.ask(self.next, first - self.next)
@@ -869,7 +931,7 @@ def collect_reply(link, incoming, capture, save, on_packet, should_stop, idle_ti
                 last_data = now
                 if save:
                     save.write(chunk)
-            elif now - last_data > idle_timeout:
+            elif now - last_data > (END_QUIET if ended else idle_timeout):
                 if ended:
                     break  # Answers lost on the way; recover() asks again.
                 raise ProtocolError("no reply for %.0f s" % idle_timeout)
@@ -1095,9 +1157,8 @@ def export(capture, prefix, per_mic, start=None, seconds=None):
     if a >= b:
         raise ValueError("no frames in that window")
     if per_mic:
-        for position, mic in enumerate(capture.channels):
-            path = "%s_mic%02d.wav" % (prefix, mic)
-            write_wav(capture, path, a, b, [position])
+        write_wavs(capture, [("%s_mic%02d.wav" % (prefix, mic), [position])
+                             for position, mic in enumerate(capture.channels)], a, b)
         print("Wrote %d WAV files %s_micNN.wav" % (len(capture.channels), prefix))
     else:
         write_wav(capture, prefix + ".wav", a, b)

@@ -2,14 +2,17 @@
 (use the repo's .venv). A fake K230 answers the capture server's commands,
 so recording runs end to end through the recorder thread."""
 
+import atexit
 import json
 import os
 import shutil
 import struct
 import sys
 import tempfile
+import threading
 import time
 import unittest
+from unittest import mock
 
 # pdm_capture.py and pdm_capture_gui.py live in the directory above this one.
 TOOLS = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -25,6 +28,14 @@ except ImportError:  # pragma: no cover - system Python without the GUI packages
     gui = None
 
 import pdm_capture as pc
+
+if gui is not None:
+    # Settings the window keeps (the recordings folder) go to a scratch
+    # folder, not the user's.
+    from PyQt6.QtCore import QSettings
+    SETTINGS = tempfile.mkdtemp()
+    QSettings.setPath(QSettings.Format.IniFormat, QSettings.Scope.UserScope, SETTINGS)
+    atexit.register(shutil.rmtree, SETTINGS, True)
 
 
 def packet(kind, payload):
@@ -372,6 +383,28 @@ class TrackStoreTest(unittest.TestCase):
             np.testing.assert_allclose(s2, (part * part).sum(axis=0))
         self.assertIsNone(store.stats(50, 50))
 
+    def test_pyramid_matches_brute_force_as_it_grows(self):
+        # 3 s grows the store past 16 ** 4 rows: ensure() adds a level and
+        # builds it from the level under it.
+        capture = gui.make_demo_capture(3.0, 4, 0x02, (0, 3, 9))
+        store, _ = gui.store_from_capture(capture)
+        self.assertEqual([level.block for level in store.levels], [16, 256, 4096, 65536])
+        data = store.data[:store.length]
+        wide = data.astype(np.float64)
+        for level in store.levels:
+            used = -(-store.length // level.block)
+            starts = np.arange(0, store.length, level.block)
+            np.testing.assert_array_equal(level.mn[:used], np.minimum.reduceat(data, starts, axis=0))
+            np.testing.assert_array_equal(level.mx[:used], np.maximum.reduceat(data, starts, axis=0))
+            np.testing.assert_allclose(level.s1[:used], np.add.reduceat(wide, starts, axis=0))
+            np.testing.assert_allclose(level.s2[:used], np.add.reduceat(wide * wide, starts, axis=0))
+        for a, b in ((0, store.length), (70000, 140001), (65535, 65537)):
+            mn, mx, s1, s2, count = store.stats(a, b)
+            self.assertEqual((mn.tolist(), mx.tolist(), count),
+                             (data[a:b].min(axis=0).tolist(), data[a:b].max(axis=0).tolist(), b - a))
+            np.testing.assert_allclose(s1, wide[a:b].sum(axis=0))
+            np.testing.assert_allclose(s2, (wide[a:b] ** 2).sum(axis=0))
+
 
 @unittest.skipIf(gui is None, "needs PyQt6 and numpy (.venv)")
 class ViewTest(unittest.TestCase):
@@ -421,6 +454,40 @@ class ViewTest(unittest.TestCase):
         self.assertAlmostEqual(w.view.spp, fitted)
         keys = [k.toString() for k in w.zoom_in_act.shortcuts()]
         self.assertEqual(keys, ["Ctrl+1", "Ctrl+="])
+
+    def test_right_drag_scrolls_the_tracks(self):
+        from PyQt6.QtCore import QEvent, QPointF
+        from PyQt6.QtGui import QMouseEvent
+        w, canvas, Btn = self.window, self.window.canvas, gui.Qt.MouseButton
+        w.resize(1200, 400)
+        w.show()
+        self.app.processEvents()  # The resize lays the channels out first.
+        w.track_height(2.0)
+        self.app.processEvents()
+        bar = w.scroll.verticalScrollBar()
+        self.assertGreater(bar.maximum(), 100)
+        w.zoom(0.25, gui.PANEL_W + w.plot_width() / 2)  # Room to pan both ways.
+        t0, spp, top = w.view.t0, w.view.spp, bar.value()
+        self.assertEqual(canvas.contextMenuPolicy(), gui.Qt.ContextMenuPolicy.PreventContextMenu)
+
+        def send(kind, x, y, button, buttons):
+            event = QMouseEvent(kind, QPointF(x, y), QPointF(x, y + 500), button, buttons,
+                                gui.Qt.KeyboardModifier.NoModifier)
+            {QEvent.Type.MouseButtonPress: canvas.mousePressEvent,
+             QEvent.Type.MouseMove: canvas.mouseMoveEvent,
+             QEvent.Type.MouseButtonRelease: canvas.mouseReleaseEvent}[kind](event)
+
+        x, y = gui.PANEL_W + 400, 150
+        send(QEvent.Type.MouseButtonPress, x, y, Btn.RightButton, Btn.RightButton)
+        send(QEvent.Type.MouseMove, x - 1, y - 60, Btn.NoButton, Btn.RightButton)
+        self.assertEqual(w.view.t0, t0)  # Straight up: time stays.
+        self.assertEqual(bar.value(), top + 60)  # The tracks follow the hand.
+        send(QEvent.Type.MouseMove, x - 200, y - 40, Btn.NoButton, Btn.RightButton)
+        self.assertAlmostEqual(w.view.t0, t0 + 200 * spp)
+        self.assertEqual(bar.value(), top + 40)
+        send(QEvent.Type.MouseButtonRelease, x - 200, y - 40, Btn.RightButton, Btn.NoButton)
+        self.assertIsNone(canvas.pan)
+        self.assertIsNone(w.view.selection)  # Not a left drag.
 
     def test_cursor_flags_on_the_ruler(self):
         w, ruler = self.window, self.window.ruler
@@ -474,6 +541,127 @@ class ViewTest(unittest.TestCase):
 
 
 @unittest.skipIf(gui is None, "needs PyQt6 and numpy (.venv)")
+class WriterTest(unittest.TestCase):
+    """Save As and WAV export run on a thread (Writer): writing a full
+    capture onto \\\\wsl.localhost took Windows tens of seconds."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QApplication.instance() or QApplication([])
+
+    def setUp(self):
+        self.scratch = tempfile.mkdtemp()
+        self.window = gui.MainWindow(link_factory=FakeK230)
+        self.window.resize(1200, 800)
+        self.window.show_capture(gui.make_demo_capture(0.5), None)
+
+    def tearDown(self):
+        if self.window.writer is not None:
+            self.window.writer.wait()
+        shutil.rmtree(self.scratch, ignore_errors=True)
+
+    def finish(self, timeout=20):
+        deadline = time.monotonic() + timeout
+        while self.window.writer is not None:
+            self.app.processEvents()
+            time.sleep(0.005)
+            self.assertLess(time.monotonic(), deadline, "timed out")
+
+    def read(self, path):
+        with open(path, "rb") as f:
+            return f.read()
+
+    def test_export_matches_write_wav(self):
+        w = self.window
+        path = os.path.join(self.scratch, "all.wav")
+        dialog = mock.Mock(**{"getSaveFileName.return_value": (path, "WAV (*.wav)"),
+                              "getExistingDirectory.return_value": self.scratch})
+        with mock.patch.object(gui, "QFileDialog", dialog):
+            w.export(False)
+            self.finish()
+            self.assertEqual(w.state[0], "Idle")
+            self.assertIn("8 channels", w.statusBar().currentMessage())
+            expected = os.path.join(self.scratch, "expected.wav")
+            pc.write_wav(w.capture, expected, *w.capture.span(), list(range(8)))
+            self.assertEqual(self.read(path), self.read(expected))
+
+            w.choose_track(2, gui.Qt.KeyboardModifier.NoModifier)
+            w.choose_track(5, gui.Qt.KeyboardModifier.ControlModifier)
+            w.export(True)
+            self.assertEqual(w.state[0], "Exporting WAV · 0 of 2 files")
+            self.finish()
+            self.assertEqual(w.state[0], "Idle")
+            for track in (2, 5):
+                pc.write_wav(w.capture, expected, *w.capture.span(), [track])
+                self.assertEqual(self.read(os.path.join(self.scratch, "demo_mic%02d.wav" % track)),
+                                 self.read(expected))
+
+    def test_window_runs_while_exporting(self):
+        w = self.window
+        release = threading.Event()
+        dialog = mock.Mock(**{"getSaveFileName.return_value": (os.path.join(self.scratch, "a.wav"), "")})
+        with mock.patch.object(gui, "QFileDialog", dialog), \
+                mock.patch.object(gui.pc, "write_wavs", lambda *a, **k: release.wait(10)):
+            started = time.monotonic()
+            w.export(False)
+            self.assertLess(time.monotonic() - started, 1.0)
+            self.assertEqual(w.state[0], "Exporting WAV")
+            for _ in range(20):
+                self.app.processEvents()
+                time.sleep(0.005)
+            self.assertIsNotNone(w.writer)
+            w.export(False)  # Refused while the first is writing.
+            self.assertEqual(dialog.getSaveFileName.call_count, 1)
+            self.assertIn("Still busy: exporting wav", w.statusBar().currentMessage())
+            release.set()
+            self.finish()
+        self.assertEqual(w.state[0], "Idle")
+
+    def test_export_error_is_shown(self):
+        w = self.window
+
+        def fail(*args, **kwargs):
+            raise OSError("No space left on device")
+
+        dialog = mock.Mock(**{"getSaveFileName.return_value": (os.path.join(self.scratch, "a.wav"), "")})
+        with mock.patch.object(gui, "QFileDialog", dialog), \
+                mock.patch.object(gui.pc, "write_wavs", fail), \
+                mock.patch.object(gui.QMessageBox, "warning") as warning:
+            w.export(False)
+            self.finish()
+        self.assertEqual(warning.call_args[0][1:], ("Exporting WAV", "No space left on device"))
+        self.assertEqual(w.state[0], "Idle")
+
+    def test_save_as_in_background(self):
+        w = self.window
+        source, target = os.path.join(self.scratch, "a.pdmcap"), os.path.join(self.scratch, "b.pdmcap")
+        with open(source, "wb") as f:
+            f.write(os.urandom(100000))
+        w.path = source
+        release = threading.Event()
+        real_copy = shutil.copyfile
+
+        def slow_copy(a, b):
+            release.wait(10)
+            return real_copy(a, b)
+
+        dialog = mock.Mock(**{"getSaveFileName.return_value": (target, "")})
+        with mock.patch.object(gui, "QFileDialog", dialog), \
+                mock.patch.object(gui.shutil, "copyfile", slow_copy):
+            w.save_as()
+            self.assertEqual(w.state[0], "Saving capture")
+            self.assertEqual(w.path, source)  # Until the copy is whole.
+            w.export(False)  # Refused meanwhile.
+            self.assertEqual(dialog.getSaveFileName.call_count, 1)
+            release.set()
+            self.finish()
+        self.assertEqual(w.path, target)
+        self.assertIn("b.pdmcap", w.windowTitle())
+        self.assertEqual(w.state[0], "Idle")
+        self.assertEqual(self.read(target), self.read(source))
+
+
+@unittest.skipIf(gui is None, "needs PyQt6 and numpy (.venv)")
 class RecordTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -503,6 +691,10 @@ class RecordTest(unittest.TestCase):
             self.app.processEvents()
             time.sleep(0.005)
             self.assertLess(time.monotonic(), deadline, "timed out")
+        # The capture file closes in the background (Recorder.run): let it
+        # finish before a test deletes it, which Windows refuses meanwhile.
+        if window.recorder is None and window.closing is not None:
+            window.closing.join(timeout)
 
     def check_capture(self, window, frames, gains=(), tracks=(0, 5, 7)):
         """The store holds what the fake sent of mics 0-7, at `gains` (Q4.12
@@ -533,6 +725,68 @@ class RecordTest(unittest.TestCase):
             window.grab()  # Paints without errors.
         finally:
             os.remove(window.path)
+
+    def test_recordings_folder(self):
+        # On Windows a folder on the host spares the WSL share's slow closes.
+        folder = os.path.join(self.scratch, "host folder")
+        os.makedirs(folder)
+        window = self.make_window()
+        self.assertEqual(window.save_folder(), os.path.abspath(gui.CAPTURE_DIR))
+        dialog = mock.Mock(**{"getExistingDirectory.return_value": folder})
+        try:
+            with mock.patch.object(gui, "QFileDialog", dialog):
+                window.choose_save_folder()
+            self.assertEqual(self.make_window().save_folder(), folder)  # Kept.
+            window.duration_box.setCurrentIndex(window.duration_box.findData(0.1))
+            window.record()
+            self.wait(window, lambda: window.recorder is None)
+            self.assertEqual(os.path.dirname(window.path), folder)
+            self.check_capture(window, 4800)
+        finally:
+            window.prefs.remove("save_folder")
+        self.assertEqual(self.make_window().save_folder(), os.path.abspath(gui.CAPTURE_DIR))
+
+    def test_stop_does_not_wait_for_the_file_to_close(self):
+        # On Windows, closing a capture written on \\wsl.localhost took about
+        # 85 ms per MB, after every byte was there: the window is idle again
+        # without waiting for it, and the file reads complete meanwhile.
+        closed = threading.Event()
+        real_open = open
+
+        class SlowClose:
+            def __init__(self, f):
+                self.f = f
+
+            def __getattr__(self, name):
+                return getattr(self.f, name)
+
+            def close(self):
+                time.sleep(2.0)
+                self.f.close()
+                closed.set()
+
+        gui.open = lambda path, mode="r", *a, **k: SlowClose(real_open(path, mode, *a, **k))
+        window = None
+        try:
+            window = self.make_window()
+            window.duration_box.setCurrentIndex(window.duration_box.findData(0.1))
+            window.record()
+            deadline = time.monotonic() + 20
+            while window.recorder is not None:
+                self.app.processEvents()
+                time.sleep(0.005)
+                self.assertLess(time.monotonic(), deadline, "timed out")
+            self.assertFalse(closed.is_set())
+            self.assertEqual(window.state[0], "Idle")
+            self.check_capture(window, 4800)
+            window.closing.join(10)
+            self.assertTrue(closed.is_set())
+        finally:
+            del gui.open
+            if window is not None and window.path:
+                if window.closing is not None:
+                    window.closing.join()
+                os.remove(window.path)
 
     def test_k230_reports_link(self):
         window = self.make_window()

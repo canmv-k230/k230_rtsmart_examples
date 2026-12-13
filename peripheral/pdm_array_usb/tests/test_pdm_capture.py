@@ -147,6 +147,69 @@ class DecodeTest(unittest.TestCase):
                              [sample_value(6, i, 0x04) for i in (0, 9, 15, 63)])
             self.assertEqual(data[30:45], bytes(15))  # Frames 10-14.
 
+    def test_wavs_in_small_writes_match_one_write(self):
+        # write_wavs writes WAV_WRITE bytes at a time, whole frames each:
+        # files written in many pieces match those written in one.
+        capture = self.check(16, 0x00FF, 0x04)
+        outputs = [("all.wav", None), ("mic6.wav", [6]), ("pair.wav", [1, 7])]
+        with tempfile.TemporaryDirectory() as directory:
+            def write(name, size):
+                saved, pdm_capture.WAV_WRITE = pdm_capture.WAV_WRITE, size
+                seen = []
+                try:
+                    pdm_capture.write_wavs(capture, [(os.path.join(directory, name + path), positions)
+                                                     for path, positions in outputs], 3, 61,
+                                           lambda done, total: seen.append((done, total)))
+                finally:
+                    pdm_capture.WAV_WRITE = saved
+                self.assertEqual(seen, [(1, 3), (2, 3), (3, 3)])
+            write("one_", 1 << 30)
+            write("small_", 100)    # 96-byte writes of 24-byte frames.
+            write("tiny_", 5)       # Less than a frame: one frame a write.
+            for path, positions in outputs:
+                with open(os.path.join(directory, "one_" + path), "rb") as f:
+                    one = f.read()
+                for prefix in ("small_", "tiny_"):
+                    with open(os.path.join(directory, prefix + path), "rb") as f:
+                        self.assertEqual(f.read(), one, prefix + path)
+                with wave.open(os.path.join(directory, "one_" + path)) as w:
+                    self.assertEqual((w.getnchannels(), w.getnframes()),
+                                     (8 if positions is None else len(positions), 58))
+
+    def test_wav_files_close_together(self):
+        # Closing a file on \\wsl.localhost took Windows 0.75 s at 3.4 MB:
+        # write_wavs closes each on a thread, all done by the time it returns.
+        capture = self.check(16, 0x00FF, 0x04)
+        closed = []
+        real_open = open
+
+        class SlowClose:
+            def __init__(self, f):
+                self.f = f
+
+            def __getattr__(self, name):
+                return getattr(self.f, name)
+
+            def close(self):
+                time.sleep(0.5)
+                self.f.close()
+                closed.append(self.f.name)
+
+        with tempfile.TemporaryDirectory() as directory:
+            paths = [os.path.join(directory, "mic%d.wav" % mic) for mic in range(8)]
+            pdm_capture.open = lambda path, mode="r": SlowClose(real_open(path, mode))
+            try:
+                started = time.monotonic()
+                pdm_capture.write_wavs(capture, [(path, [mic]) for mic, path in enumerate(paths)])
+                elapsed = time.monotonic() - started
+            finally:
+                del pdm_capture.open
+            self.assertEqual(sorted(closed), sorted(paths))
+            self.assertLess(elapsed, 2.0)  # Not 8 x 0.5 s.
+            for mic, path in enumerate(paths):
+                with wave.open(path) as w:
+                    self.assertEqual((w.getnchannels(), w.getnframes()), (1, 64))
+
     def test_export_window_counts_from_start(self):
         """Frames lost before the first and after the last delivered one are
         silence, and --start counts from START, not from the first frame."""
@@ -438,7 +501,9 @@ class FakeStream:
     packets after it. Frames in `dropped` ranges never existed (the FPGA
     dropped them). The K230 answers a 'resend' line while it streams with
     'D' packets and 'R', and after its 'E' with 'D' packets and an 'E' stop
-    "resent". It sends one live packet per read, and holds back each packet
+    "resent"; `resend_losses` are (line, offset, count): the link drops
+    `count` bytes from `offset` into the answer to resend line `line` (0 is
+    the first). It sends one live packet per read, and holds back each packet
     until the host has asked for what it could tell was missing two packets
     earlier, so answers land mid-stream as they do at 6 MB/s. Protocol 3
     knows no resend during a capture: any byte stops it. A `gain=` token is
@@ -451,12 +516,15 @@ class FakeStream:
     ROW = 64
 
     def __init__(self, frames=2048, per_packet=64, losses=(), dropped=(), protocol=4,
-                 answer_after_end=None, pause_after_answer=False):
+                 answer_after_end=None, pause_after_answer=False, resend_losses=(),
+                 lost_answers=()):
         self.gain = [pdm_capture.GAIN_UNITY] * self.HEADER["mics"]
         self.frames, self.per_packet, self.dropped = frames, per_packet, dropped
         self.pause_after_answer = pause_after_answer  # Until the host sends more.
         self.paused = False
         self.losses, self.protocol = losses, protocol
+        self.resend_losses = resend_losses
+        self.lost_answers = lost_answers  # Resend lines whose 'R' USB loses whole.
         self.answer_after_end = answer_after_end  # 'E' for lines after the capture.
         self.data = stream_packets(frames, per_packet, self.ROW, dropped)
         self.lock = threading.Lock()
@@ -564,10 +632,18 @@ class FakeStream:
         elif line.startswith("resend"):
             fields = dict(token.split("=") for token in line.split()[1:])
             first, count = int(fields["first"]), int(fields["frames"])
-            self.resends += 1
             data, total = self.held(first, count)
+            for line, offset, lost in self.resend_losses:
+                if line == self.resends:
+                    data = data[:offset] + data[offset + lost:]
+                    if self.streaming and line + 1 < pdm_capture.RESEND_TRIES:
+                        self.due.append(self.sent_chunks)  # The host will ask again.
+            line = self.resends
+            self.resends += 1
             if self.streaming:
-                self.out += data + packet("R", {"first": first, "asked": count, "frames": total})
+                self.out += data
+                if line not in self.lost_answers:
+                    self.out += packet("R", {"first": first, "asked": count, "frames": total})
                 self.paused = self.pause_after_answer
             elif self.answer_after_end is not None:
                 self.out += packet("E", self.answer_after_end)
@@ -647,6 +723,41 @@ class StreamRecoveryTest(unittest.TestCase):
         self.check_complete(fake, capture, loaded)
         self.assertIn("host USB lost data: 2 damaged 'D' packets; 192 frames resent, 0 still lost",
                       pdm_capture.summary_lines(loaded))
+
+    def test_damaged_resend_is_asked_again(self):
+        # USB damages the resent copy too: the host asks again while the
+        # stream runs, since its history ring holds only about 1 s.
+        fake = FakeStream(losses=[(5, 2000, 1536)], resend_losses=[(0, 2000, 1536)])
+        capture, loaded, recovered = self.record(fake)
+        self.assertEqual(capture.damaged, [(256, 64), (256, 64)])
+        self.assertEqual(fake.commands[1:], ["resend first=256 frames=64"] * 2)
+        self.assertEqual([r.get("stop") for r in capture.resent], [None] * 2)
+        self.assertEqual(recovered, 0)
+        self.check_complete(fake, capture, loaded)
+
+    def test_resend_tries_are_capped(self):
+        # Every resent copy damaged: RESEND_TRIES lines while streaming,
+        # then recover() asks once more after the end.
+        tries = pdm_capture.RESEND_TRIES
+        fake = FakeStream(losses=[(5, 2000, 1536)],
+                          resend_losses=[(line, 2000, 1536) for line in range(tries)])
+        capture, loaded, recovered = self.record(fake)
+        self.assertEqual(fake.commands[1:], ["resend first=256 frames=64"] * (tries + 1))
+        self.assertEqual([r.get("stop") for r in capture.resent], [None] * tries + ["resent"])
+        self.assertEqual(recovered, 64)
+        self.check_complete(fake, capture, loaded)
+
+    def test_lost_answer_does_not_hold_the_end(self):
+        # USB loses an 'R' whole: its line never gets an answer. Once the
+        # 'E' is in, a short quiet ends the wait (the full idle timeout held
+        # Stop for 5 s); the resent frames themselves arrived.
+        fake = FakeStream(losses=[(5, 2000, 1536)], lost_answers=[0])
+        started = time.monotonic()
+        capture, loaded, recovered = self.record(fake)
+        self.assertLess(time.monotonic() - started, 2.0)  # Not the 5 s idle timeout.
+        self.assertEqual(fake.commands[1:], ["resend first=256 frames=64"])
+        self.assertEqual((capture.resent, recovered), ([], 0))
+        self.check_complete(fake, capture, loaded)
 
     def test_resend_answered_after_the_end(self):
         # The last 'D' packet is damaged: the host can tell only once the

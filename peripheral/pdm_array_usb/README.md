@@ -103,10 +103,13 @@ and shows the USB load. One row per mic on a shared time axis shows its
 lane, L/R side, gain when not 0 dB and peak level; a Link row marks missing
 frames and counts the errors the capturer reports; the Measure panel shows
 the A and B cursors and each mic's peak, AC RMS and DC offset. Recordings
-save themselves to `build/capture` under the current directory. Click a
+save themselves to `build/capture` under the current directory, or to the
+folder *File > Recordings Folder* chose (kept between runs). On Windows,
+run from `\\wsl.localhost`, pick a folder on the Windows disk: closing a
+file written onto the WSL share takes about 85 ms per MB. Click a
 channel's name to choose what plays (Cmd/Ctrl-click toggles, Shift-click
 selects a range); *Export* writes WAV at the capture's width, with missing
-frames as silence.
+frames as silence. *Save As* and *Export* write in the background.
 
 *Gain* opens one dB box per mic of the capturer's FPGA (from its last
 `info`; 32 before one), from -60 dB to +24.08 dB, or `Mute`; *All mics*
@@ -118,7 +121,8 @@ kept for the session; they cannot change while a capture runs.
 | Click / drag / Shift-click | Place cursor A / select A-B / move the nearer cursor |
 | Drag a cursor's flag on the ruler | Move that cursor |
 | Double-click | Select everything |
-| Wheel or pinch / Shift-wheel, sideways swipe, ruler or middle drag | Zoom around the pointer / pan |
+| Wheel or pinch / Shift-wheel, sideways swipe, ruler drag | Zoom around the pointer / pan |
+| Right or middle drag | Grab the channels: pan sideways, scroll up and down |
 | Wheel over the channel names | Scroll them |
 | `R` / `Space` | Start or stop recording / play or stop |
 | Cmd/Ctrl `1` or `=` / `3` or `-` / `F` / `E` | Zoom in / out / fit / to A-B |
@@ -154,12 +158,17 @@ does nothing else. The tools do both (`set_buffer_size(rx_size=16 << 20)`
 and a reader thread); do the same in your own host programs. That makes the
 loss rare, not impossible: 3 of 41 later 15 MB snapshots still lost data,
 and one of six full-array 48 kHz 32-bit streams lost 1536 bytes inside a
-`D` packet.
+`D` packet. How often varies with the Windows host: two full-array streams
+recorded a minute apart lost 1536 bytes 4 times a second (16-bit, 15 s)
+and 0.8 times a second (32-bit, 83 s).
 
 Recordings survive it. The tools read every capture tolerantly (see
 Protocol), and ask the K230 again with `resend` for each `D` packet that
 arrived damaged or not at all: a stream at once while it runs, a snapshot
 after its upload, and anything still missing once more after the capture.
+A stream's resent copy can arrive damaged too, so the tools ask again at
+once, up to three times in all; after the capture the K230's history ring
+holds only the last second.
 The summary says so: `host USB lost data: 1 damaged 'D' packet; 512 frames
 resent, 0 still lost`. No USB loss aborts a recording; at worst frames stay
 missing, shown as gaps and exported as silence.

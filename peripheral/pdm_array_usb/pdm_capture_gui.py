@@ -23,7 +23,8 @@ Esc clear.
 
 Needs PyQt6, pyqtgraph, numpy and pyserial, and pdm_capture.py beside it;
 see README.md beside it. Recordings go to build/capture under the current
-directory, as the command line's do.
+directory, as the command line's do, or to the folder File > Recordings
+Folder chose.
 """
 
 import json
@@ -31,13 +32,14 @@ import math
 import os
 import shutil
 import sys
+import threading
 import time
 
 os.environ.setdefault("PYQTGRAPH_QT_LIB", "PyQt6")
 
 import numpy as np
 from PyQt6.QtCore import (QBuffer, QByteArray, QEvent, QIODevice, QPointF, QRectF, QSize, Qt,
-                          QThread, QTimer)
+                          QSettings, QThread, QTimer, pyqtSignal)
 from PyQt6.QtGui import (QAction, QColor, QFont, QIcon, QKeySequence, QPainter, QPalette, QPen,
                          QPixmap, QPolygonF)
 from PyQt6.QtMultimedia import QAudioFormat, QAudioSink, QMediaDevices
@@ -53,7 +55,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import pdm_capture as pc  # noqa: E402
 
-CAPTURE_DIR = os.path.join("build", "capture")  # Under the current directory.
+CAPTURE_DIR = os.path.join("build", "capture")  # Under the current directory, unless set.
 PANEL_W = 156      # Channel names.
 RULER_H = 36
 LINK_H = 40        # The Link row under the channels.
@@ -348,17 +350,24 @@ class TrackStore:
                     getattr(level, name)[:used] = getattr(old, name)[:used]
             levels.append(level)
             block *= LEVEL_BLOCK
-        added = len(levels) > len(self.levels)
+        kept = len(self.levels)
         self.levels = levels
-        if added and self.length:
-            self.update_levels(0, self.length)
+        if len(levels) > kept and self.length:
+            # Only the new top levels, from the level under them: a full
+            # rebuild here froze the window for seconds in long recordings.
+            self.update_levels(0, self.length, kept)
 
-    def update_levels(self, a, b):
-        """Recompute every level's blocks that cover rows [a, b)."""
+    def update_levels(self, a, b, start=0):
+        """Recompute the blocks that cover rows [a, b) in every level from
+        `start` on; the levels under it must be current."""
         mn = mx = self.data
         s1 = s2 = None
         count = self.length
-        for level in self.levels:
+        for level in self.levels[:start]:
+            mn, mx, s1, s2 = level.mn, level.mx, level.s1, level.s2
+            count = -(-count // LEVEL_BLOCK)
+            a, b = a // LEVEL_BLOCK, -(-b // LEVEL_BLOCK)
+        for level in self.levels[start:]:
             j0, j1 = a // LEVEL_BLOCK, -(-b // LEVEL_BLOCK)
             segment = slice(j0 * LEVEL_BLOCK, min(j1 * LEVEL_BLOCK, count))
             starts = np.arange(0, segment.stop - segment.start, LEVEL_BLOCK)
@@ -428,25 +437,39 @@ class TrackStore:
 
     def stats(self, a, b):
         """Per-track min, max, sum and sum of squares over rows [a, b), and the
-        row count. Whole blocks come from the pyramid's first level."""
+        row count. Whole blocks come from the coarsest pyramid level that
+        holds them, so a long span costs no more than a short one (the
+        window asks for the whole capture twice a second while recording)."""
         a, b = max(0, int(a)), min(self.length, int(b))
         if b <= a:
             return None
-        j0, j1 = -(-a // LEVEL_BLOCK), b // LEVEL_BLOCK
         parts = []
-        if self.levels and j1 > j0:
-            level = self.levels[0]
-            parts.append((level.mn[j0:j1].min(axis=0), level.mx[j0:j1].max(axis=0),
-                          level.s1[j0:j1].sum(axis=0), level.s2[j0:j1].sum(axis=0)))
-            edges = ((a, j0 * LEVEL_BLOCK), (j1 * LEVEL_BLOCK, b))
-        else:
-            edges = ((a, b),)
-        for x, y in edges:
+
+        def rows(x, y):
             if y > x:
                 values = self.data[x:y]
                 wide = values.astype(np.float64)
                 parts.append((values.min(axis=0), values.max(axis=0), wide.sum(axis=0),
                               (wide * wide).sum(axis=0)))
+
+        def blocks(level):
+            def take(x, y):
+                if y > x:
+                    parts.append((level.mn[x:y].min(axis=0), level.mx[x:y].max(axis=0),
+                                  level.s1[x:y].sum(axis=0), level.s2[x:y].sum(axis=0)))
+            return take
+
+        # x, y index the entries of the level below `level` (rows at first);
+        # its whole blocks go up a level, the edges stay at this one.
+        take, x, y = rows, a, b
+        for level in self.levels:
+            j0, j1 = -(-x // LEVEL_BLOCK), y // LEVEL_BLOCK
+            if j1 <= j0:
+                break
+            take(x, j0 * LEVEL_BLOCK)
+            take(j1 * LEVEL_BLOCK, y)
+            take, x, y = blocks(level), j0, j1
+        take(x, y)
         mn = np.min([part[0] for part in parts], axis=0)
         mx = np.max([part[1] for part in parts], axis=0)
         s1 = np.sum([part[2] for part in parts], axis=0)
@@ -577,6 +600,7 @@ class Recorder(QThread):
         self.command = None
         self.capture = None
         self.error = None
+        self.closing = None  # Thread closing the capture file (see run).
         self._stop = False
 
     def request_stop(self):
@@ -600,16 +624,48 @@ class Recorder(QThread):
                 def seen(capture, kind):
                     self.capture = capture
 
-                with open(self.path, "wb") as save:
+                save = open(self.path, "wb")
+                try:
                     # A protocol-4 stream asks again for lost frames as it runs.
                     self.capture = pc.run_command(link, self.command, save, seen,
                                                   lambda: self._stop)
                     # What USB still lacks, from capturer RAM.
                     pc.recover(link, self.capture, save, seen)
+                finally:
+                    # Every byte is written; only the close is left, and on
+                    # Windows closing a file written on a network share such
+                    # as \\wsl.localhost costs about 85 ms per MB of the whole
+                    # file (a 100 MB stream held Stop for 9 s). Reading it
+                    # meanwhile is fine; deleting it waits (recording_done).
+                    save.flush()
+                    self.closing = threading.Thread(target=save.close, name="pdm-save-close")
+                    self.closing.start()
             finally:
                 link.close()
             if self.capture.end.get("stop") == "error":
                 self.error = self.capture.end.get("error", "capture failed")
+        except Exception as error:  # Reported in the window.
+            self.error = str(error) or type(error).__name__
+
+
+class Writer(QThread):
+    """Writes files in the background: Save As and WAV export. On Windows a
+    full capture took tens of seconds to write onto the WSL share
+    (\\wsl.localhost), with the window frozen while it ran in it.
+    `work(progress)` does the writing, `progress(files written, files)`;
+    `busy` is the state shown meanwhile, `message` once it is done, and
+    `done()` runs on the GUI thread after it succeeds."""
+
+    progress = pyqtSignal(int, int)
+
+    def __init__(self, work, busy, message, done=None):
+        super().__init__()
+        self.work, self.busy, self.message, self.done = work, busy, message, done
+        self.error = None
+
+    def run(self):
+        try:
+            self.work(self.progress.emit)
         except Exception as error:  # Reported in the window.
             self.error = str(error) or type(error).__name__
 
@@ -859,10 +915,12 @@ class TracksCanvas(QWidget):
         self.window = window
         self.anchor = None
         self.press_x = None
-        self.pan = None         # (x, t0) while panning with the middle button.
+        self.pan = None         # (x, t0, global y, channel scroll) while dragging to scroll.
         self.marks = []         # Link row: (x0, x1, label, row) as last painted.
         self.setMouseTracking(True)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        # Right-drag scrolls: no toolbar menu from the main window at its release.
+        self.setContextMenuPolicy(Qt.ContextMenuPolicy.PreventContextMenu)
 
     def resize_for_tracks(self):
         store = self.window.store
@@ -1161,8 +1219,11 @@ class TracksCanvas(QWidget):
         x, y = event.position().x(), event.position().y()
         if w.store is None:
             return
-        if event.button() == Qt.MouseButton.MiddleButton:
-            self.pan = (x, w.view.t0)
+        if event.button() in (Qt.MouseButton.RightButton, Qt.MouseButton.MiddleButton):
+            # Grab the tracks: sideways pans time, up and down scrolls the
+            # channels. The canvas moves as they scroll, so y is global.
+            self.pan = (x, w.view.t0, event.globalPosition().y(),
+                        w.scroll.verticalScrollBar().value())
             self.setCursor(Qt.CursorShape.ClosedHandCursor)
             return
         if event.button() != Qt.MouseButton.LeftButton:
@@ -1181,9 +1242,14 @@ class TracksCanvas(QWidget):
         w = self.window
         x, y = event.position().x(), event.position().y()
         if self.pan is not None:
-            w.view.follow = False
-            w.view.t0 = self.pan[1] - (x - self.pan[0]) * w.view.spp
-            w.view_changed()
+            x0, t0, y0, top = self.pan
+            # A drag up or down a pixel or two off straight leaves the time
+            # alone, so it doesn't stop the view following a recording.
+            if abs(x - x0) >= 3 or w.view.t0 != t0:
+                w.view.follow = False
+                w.view.t0 = t0 - (x - x0) * w.view.spp
+                w.view_changed()
+            w.scroll.verticalScrollBar().setValue(int(round(top - (event.globalPosition().y() - y0))))
         elif event.buttons() & Qt.MouseButton.LeftButton:
             self.drag(x)
         else:
@@ -1199,7 +1265,8 @@ class TracksCanvas(QWidget):
 
     def mouseReleaseEvent(self, event):
         self.anchor = None
-        if self.pan is not None:
+        if self.pan is not None and not event.buttons() & (Qt.MouseButton.RightButton |
+                                                           Qt.MouseButton.MiddleButton):
             self.pan = None
             self.setCursor(Qt.CursorShape.CrossCursor)
 
@@ -1381,11 +1448,17 @@ class MainWindow(QMainWindow):
     def __init__(self, link_factory=None):
         super().__init__()
         self.link_factory = link_factory
+        # Kept between runs; on Windows in %APPDATA%\\pdm_capture.
+        self.prefs = QSettings(QSettings.Format.IniFormat, QSettings.Scope.UserScope,
+                               "pdm_capture", "pdm_capture_gui")
         self.capture = None
         self.store = None
         self.path = None
         self.recorder = None
+        self.writer = None
+        self.writer_text = ""
         self.runs_done = 0
+        self.closing = None  # Thread closing the last capture file (Recorder.run).
         self.port_names = {}       # Port -> capturer name, from the USB IDs.
         self.port_info = {}        # Port -> the capturer's last 'info' header.
         # Q4.12 gain of mics 0, 1, 2, ... for the next capture (0 dB past the
@@ -1454,6 +1527,9 @@ class MainWindow(QMainWindow):
         file_menu.addAction(self.action("&Open Capture...", self.open_dialog, QKeySequence.StandardKey.Open))
         self.save_act = self.action("&Save Capture As...", self.save_as, QKeySequence.StandardKey.Save)
         file_menu.addAction(self.save_act)
+        self.folder_act = self.action("Recordings &Folder...", self.choose_save_folder)
+        file_menu.addAction(self.folder_act)
+        self.show_save_folder()
         file_menu.addSeparator()
         self.export_act = self.action("&Export Playing Channels as WAV...",
                                       lambda: self.export(False), "Ctrl+Shift+E")
@@ -2118,22 +2194,33 @@ class MainWindow(QMainWindow):
         self.levels_note.setText("%s · %s frames%s" % (
             "From A to B" if span else "Whole capture", "{:,}".format(count),
             " · gaps count as silence" if store.missing else ""))
+        # Items are made once and their text changed in place: making all of
+        # them and sizing every row again cost about 50 ms each time.
         table, fs = self.level_table, store.full_scale
-        table.setRowCount(store.nch)
+        new_rows = table.rowCount() != store.nch
+        if new_rows:
+            table.setRowCount(store.nch)
         numbers = Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
         for t, mic in enumerate(store.channels):
             mean = s1[t] / count
             rms = math.sqrt(max(s2[t] / count - mean * mean, 0.0))
             peak = max(abs(float(mn[t])), abs(float(mx[t])))
-            name = QTableWidgetItem(str(mic))
-            name.setData(Qt.ItemDataRole.DecorationRole, self.mic_color(mic))
-            table.setItem(t, 0, name)
-            for column, text in ((1, fmt_db(peak / fs)), (2, fmt_db(rms / fs)),
-                                 (3, "%+.2f%%" % (100 * mean / fs))):
-                item = QTableWidgetItem(text)
-                item.setTextAlignment(numbers)
-                table.setItem(t, column, item)
-        table.resizeRowsToContents()
+            texts = (str(mic), fmt_db(peak / fs), fmt_db(rms / fs), "%+.2f%%" % (100 * mean / fs))
+            for column, text in enumerate(texts):
+                item = table.item(t, column)
+                if item is None:
+                    item = QTableWidgetItem()
+                    if column:
+                        item.setTextAlignment(numbers)
+                    table.setItem(t, column, item)
+                    new_rows = True
+                if item.text() != text:
+                    item.setText(text)
+            name, color = table.item(t, 0), self.mic_color(mic)
+            if name.data(Qt.ItemDataRole.DecorationRole) != color:
+                name.setData(Qt.ItemDataRole.DecorationRole, color)
+        if new_rows:
+            table.resizeRowsToContents()
 
     # ------------------------------------------------------------ data
 
@@ -2148,8 +2235,24 @@ class MainWindow(QMainWindow):
         self.setWindowTitle("PDM Capture — %s" % (os.path.basename(path) if path else "demo"))
         self.fit()
 
+    def save_folder(self):
+        """Where recordings go: build/capture under the current directory
+        unless chosen. On Windows, a folder on the host rather than the WSL
+        share (\\\\wsl.localhost) spares the share's slow closes."""
+        return self.prefs.value("save_folder", "", str) or os.path.abspath(CAPTURE_DIR)
+
+    def show_save_folder(self):
+        self.folder_act.setStatusTip("Recordings go to " + self.save_folder())
+
+    def choose_save_folder(self):
+        folder = QFileDialog.getExistingDirectory(self, "Save recordings to", self.save_folder())
+        if folder:
+            self.prefs.setValue("save_folder", os.path.abspath(folder))
+            self.show_save_folder()
+            self.statusBar().showMessage("Recordings go to " + self.save_folder(), 8000)
+
     def open_dialog(self):
-        path, _ = QFileDialog.getOpenFileName(self, "Open capture", os.path.abspath(CAPTURE_DIR),
+        path, _ = QFileDialog.getOpenFileName(self, "Open capture", self.save_folder(),
                                               "PDM captures (*.pdmcap)")
         if path:
             self.open_path(path)
@@ -2166,17 +2269,24 @@ class MainWindow(QMainWindow):
             if capture.truncated is not None else ""), 8000)
 
     def save_as(self):
-        if not self.path or self.recorder:
+        if not self.path or self.recorder or self.writer_busy():
             return
         path, _ = QFileDialog.getSaveFileName(self, "Save capture as", self.path,
                                               "PDM captures (*.pdmcap)")
-        if path and os.path.abspath(path) != os.path.abspath(self.path):
-            shutil.copyfile(self.path, path)
-            self.path = path
-            self.setWindowTitle("PDM Capture — %s" % os.path.basename(path))
+        if not path or os.path.abspath(path) == os.path.abspath(self.path):
+            return
+        source, capture = self.path, self.capture
+
+        def saved():
+            if self.capture is capture and self.path == source:
+                self.path = path
+                self.setWindowTitle("PDM Capture — %s" % os.path.basename(path))
+
+        self.start_writer(lambda progress: shutil.copyfile(source, path), "Saving capture",
+                          "Saved %s" % path, saved)
 
     def export(self, each):
-        if self.capture is None or self.store is None or self.recorder:
+        if self.capture is None or self.store is None or self.recorder or self.writer_busy():
             return
         tracks = self.playing_tracks()
         base = self.store.base or 0
@@ -2192,17 +2302,55 @@ class MainWindow(QMainWindow):
             folder = QFileDialog.getExistingDirectory(self, "Export each channel to", os.path.dirname(stem))
             if not folder:
                 return
-            for t in tracks:
-                pc.write_wav(self.capture, os.path.join(folder, "%s_mic%02d.wav" % (
-                    os.path.basename(stem), self.store.channels[t])), a, b, [t])
+            outputs = [(os.path.join(folder, "%s_mic%02d.wav" % (
+                os.path.basename(stem), self.store.channels[t])), [t]) for t in tracks]
             message = "Wrote %d WAV files to %s" % (len(tracks), folder)
         else:
             path, _ = QFileDialog.getSaveFileName(self, "Export WAV", stem + ".wav", "WAV (*.wav)")
             if not path:
                 return
-            pc.write_wav(self.capture, path, a, b, tracks)
+            outputs = [(path, tracks)]
             message = "Wrote %s: %d channels" % (path, len(tracks))
-        self.statusBar().showMessage(message + (" (A to B)" if self.view.selection else ""), 8000)
+        message += " (A to B)" if self.view.selection else ""
+        capture = self.capture
+        self.start_writer(lambda progress: pc.write_wavs(capture, outputs, a, b, progress),
+                          "Exporting WAV", message, total=len(outputs))
+
+    def writer_busy(self):
+        """One Save As or export at a time."""
+        if self.writer is not None:
+            self.statusBar().showMessage("Still busy: %s" % self.writer.busy.lower(), 4000)
+        return self.writer is not None
+
+    def start_writer(self, work, busy, message, done=None, total=1):
+        self.writer = Writer(work, busy, message, done)
+        self.writer.progress.connect(self.writer_progress)
+        self.writer.finished.connect(self.writer_done)
+        self.writer_progress(0, total)
+        self.writer.start()
+
+    def writer_progress(self, done, total):
+        self.writer_text = self.writer.busy + (" · %d of %d files" % (done, total) if total > 1 else "")
+        if self.recorder is None and not self.player.playing():
+            self.show_idle()
+
+    def show_idle(self):
+        """State shown when not recording or playing: a Writer may be running."""
+        if self.writer is not None:
+            self.set_state(self.writer_text, "warning")
+        else:
+            self.set_state("Idle", "text2")
+
+    def writer_done(self):
+        writer, self.writer = self.writer, None
+        if self.recorder is None and not self.player.playing():
+            self.show_idle()
+        if writer.error:
+            QMessageBox.warning(self, writer.busy, writer.error)
+            return
+        if writer.done is not None:
+            writer.done()
+        self.statusBar().showMessage(writer.message, 8000)
 
     # ------------------------------------------------------------ device
 
@@ -2249,7 +2397,11 @@ class MainWindow(QMainWindow):
             return
         self.player.stop()
         self.play_done()
-        path = pc.reserve_capture_path(CAPTURE_DIR, "snapshot" if ram else "stream")
+        try:
+            path = pc.reserve_capture_path(self.save_folder(), "snapshot" if ram else "stream")
+        except OSError as error:
+            QMessageBox.warning(self, "Start", "Cannot record into %s: %s" % (self.save_folder(), error))
+            return
         # The mic list is resolved once the capturer says how many it has.
         self.recorder = Recorder(port, (ram, rate, pcm_format, self.mics_edit.text().strip(), frames),
                                  path, self.link_factory, self.gains)
@@ -2328,17 +2480,20 @@ class MainWindow(QMainWindow):
 
     def recording_done(self):
         recorder, self.recorder = self.recorder, None
+        self.closing = recorder.closing  # The capture file may still be closing.
         if recorder.info is not None:
             self.port_info[recorder.port] = recorder.info
             self.update_bandwidth()
         self.ingest(recorder.capture)
         self.timer.stop()
         self.set_recording(False)
-        self.set_state("Idle", "text2")
+        self.show_idle()
         self.view.follow = False
         self.capture = recorder.capture
         error = recorder.error
         if self.capture is None or self.capture.header is None:
+            if self.closing is not None:
+                self.closing.join()  # Windows refuses to delete an open file.
             if os.path.exists(self.path) and os.path.getsize(self.path) == 0:
                 os.remove(self.path)
             self.path = None
@@ -2389,13 +2544,15 @@ class MainWindow(QMainWindow):
         self.play_act.setText("Play")
         self.refresh_icons()
         if self.recorder is None:
-            self.set_state("Idle", "text2")
+            self.show_idle()
         self.view_changed()
 
     def closeEvent(self, event):
         if self.recorder is not None:
             self.recorder.request_stop()
             self.recorder.wait(5000)
+        if self.writer is not None:
+            self.writer.wait()  # A file cut short is worse than a wait.
         self.player.stop()
         super().closeEvent(event)
 
