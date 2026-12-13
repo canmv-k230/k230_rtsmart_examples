@@ -1,0 +1,5 @@
+pyserial>=3.5
+# pdm_capture_gui.py only
+numpy>=2.0
+PyQt6>=6.5
+pyqtgraph>=0.13

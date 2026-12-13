@@ -102,6 +102,24 @@ if RTSMART_ENABLE_PERIPHERAL_EXAMPLES
             JSON manifest polling, Range resume, direct-to-flash streaming,
             and mbedTLS TLS support.
 
+    config RTSMART_PERIPHERAL_ENABLE_PDM_ARRAY
+        bool "Enable Build PDM microphone array capture test"
+        default n
+        help
+            Capture from the Tang Nano 9K PDM microphone array through the
+            drv_pdm_array HAL and optionally save a .pdmcap snapshot. Needs a
+            kernel with BSP_USING_PDM_ARRAY.
+
+    config RTSMART_PERIPHERAL_ENABLE_PDM_ARRAY_USB
+        bool "Enable Build PDM microphone array USB capture server"
+        default n
+        help
+            Serve the PDM microphone array over the USB serial port
+            /dev/ttyGS0 to the host tools beside its source in
+            pdm_array_usb/ (pdm_capture.py, pdm_capture_gui.py). Needs a
+            kernel with BSP_USING_PDM_ARRAY and a USB device configuration
+            with CDC.
+
     config RTSMART_PERIPHERAL_ENABLE_PM
         bool "Enable Build pm"
         default y
