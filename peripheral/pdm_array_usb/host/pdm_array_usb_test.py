@@ -23,7 +23,7 @@ carried. Packets that arrive damaged or not at all are asked for again with
 kept), and the test reports how many were. --inject-loss drops 1536 bytes
 once in each capture, as Windows' usbser.sys does. The gain test checks the
 FPGA's per-mic gain sample for sample on the slots of unwired lanes, which
-read a constant -4,000,000. The exit status is 0 only if every test passes.
+read a constant -8,000,000. The exit status is 0 only if every test passes.
 """
 
 import argparse
@@ -35,26 +35,23 @@ import time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import pdm_capture as pc  # noqa: E402
 
-PROTOCOL = 4
+PROTOCOL = 5
 RATES_HZ = pc.RATES_HZ
 INJECTED_LOSS = 1536  # What usbser.sys loses at a time (or twice that).
 UNITY = pc.GAIN_UNITY  # Q4.12 gain of 0 dB.
-CLIP = 4194304        # The FPGA clips 24-bit samples to +-CLIP.
-UNWIRED = -4000000    # What a lane without a microphone reads.
+UNWIRED = -pc.DC_FULL_SCALE[0x04]
 IDLE_TIMEOUT = 10.0   # Seconds without a byte before a reply has failed.
 
 
-def gained(sample, gain, pcm_format):
-    """The FPGA's output for a 24-bit filter sample at a Q4.12 gain: scaled
-    rounding half up, clipped, then rounded to 16 bits for format 0x02."""
-    value = max(-CLIP, min(CLIP, (sample * gain + 2048) >> 12))
-    return max(-16384, min(16384, (value + 128) >> 8)) if pcm_format == 0x02 else value
-
-
-def decode(sample_bytes, pcm_format):
-    """One 'D' sample as the 24-bit value (16-bit for format 0x02)."""
-    value = int.from_bytes(sample_bytes, "little", signed=True)
-    return value >> 8 if pcm_format == 0x05 else value
+def gained(sample, gain, pcm_format, wide):
+    """Q4.12 gain at FIFO precision, followed by output rounding and saturation."""
+    width = 32 if wide else 24
+    bits = pc.FORMAT_BITS[pcm_format]
+    value = ((sample << (width - 24)) * gain + 2048) >> 12
+    if bits < width:
+        value = (value + (1 << (width - bits - 1))) >> (width - bits)
+    bound = 1 << (min(width, bits) - 1)
+    return max(-bound, min(bound - 1, value)) << max(0, bits - width)
 
 
 class TestFailure(Exception):
@@ -114,10 +111,10 @@ class LossyLink:
 class Reply:
     """One command's reply, read by pdm_capture's client: `capture` (its
     header, end, runs, damaged packets and resend answers) and every 'S'
-    status in order. A protocol-4 stream asks for lost frames while it runs.
+    status in order. A stream asks for lost frames while it runs.
     Pass `capture` to add a 'resend' reply to the capture it completes."""
 
-    def __init__(self, link, command, stop_after=None, capture=None):
+    def __init__(self, link, command, stop_after=None, capture=None, controls=()):
         self.statuses = []
         headers = []
         started = time.monotonic()
@@ -131,10 +128,23 @@ class Reply:
                 if kind == "S":
                     self.statuses.append(capture.status)
 
+        def next_request():
+            nonlocal sent
+            if sent == len(controls) or len(capture.gain_events) != sent:
+                return None
+            earliest = capture.gain_events[-1].get("apply_frame", 0) + 512 if sent else 1024
+            if capture.held() >= earliest:
+                sent += 1
+                return (sent, *controls[sent - 1])
+
+        sent = 0
+        if controls:
+            capture = pc.Capture()
         stop = None if stop_after is None else lambda: time.monotonic() - started > stop_after
         try:
             self.capture = pc.run_command(link, command, on_packet=seen, should_stop=stop,
-                                          idle_timeout=IDLE_TIMEOUT, capture=capture)
+                                          idle_timeout=IDLE_TIMEOUT, capture=capture,
+                                          gain_request=next_request if controls else None)
         except pc.ProtocolError as error:
             raise TestFailure("'%s': %s" % (command, error)) from None
         self.header, self.end = self.capture.header, self.capture.end or {}
@@ -197,6 +207,8 @@ class Tests:
         for key, value in (("capturer", "K230"), ("protocol", PROTOCOL), ("mode", "info")):
             check(h.get(key) == value, "%s is %r, not %r" % (key, h.get(key), value))
         check(h.get("mics") in (16, 32), "mics %r" % h.get("mics"))
+        check(h.get("device") == 0xd1 and h.get("map_version") == 4, "not a V4 array")
+        check(h.get("format_mask", 0) & 7 == 7, "suite requires S16, S24 and S32")
         check(h.get("depth", 0) > 0 and h.get("ram_bytes", 0) > 0 and h.get("link_bytes_per_s", 0) > 0,
               "depth, ram_bytes and link_bytes_per_s must be positive")
         check(set(RATES_HZ) <= set(h.get("rates", [])), "rates %r" % h.get("rates"))
@@ -205,7 +217,9 @@ class Tests:
             h["mics"], h["depth"], h["ram_bytes"] >> 20, mbps(h["link_bytes_per_s"]))
         if "sck_hz" in h:
             text += "; SCK %g MHz" % (h["sck_hz"] / 1e6)
-        return text
+        return text + "; build %s git %s flags 0x%x pages 0x%04x formats 0x%04x link 0x%04x" % (
+            h["fpga_build"], h.get("fpga_git", "00000000"), h.get("build_flags", 0),
+            h.get("page_mask", 0), h["format_mask"], h["link_config"])
 
     def test_errors(self):
         for command, words in (("capture format=0x0c", "format"), ("capture mask=0", "mask"),
@@ -219,13 +233,15 @@ class Tests:
                   "'%s' gave %s" % (command, reply.end))
         return "9 bad commands refused"
 
-    def capture(self, ram, rate, pcm_format, mask, frames, stop_after=None, gain=None):
+    def capture(self, ram, rate, pcm_format, mask, frames, stop_after=None, gain=None, controls=(), limit=0):
         """mask None leaves mask= out: the server then takes every mic.
         gain, a list of Q4.12 values, is sent as gain=."""
-        command = "capture mode=%s rate=%d format=0x%02x frames=%d" % (
+        command = "capture mode=%s rate=%d format=0x%02x frames=%d cal=off" % (
             "ram" if ram else "stream", rate, pcm_format, frames)
         if mask is not None:
             command += " mask=0x%x" % mask
+        if limit:
+            command += " limit=%d" % limit
         if gain is not None:
             command += " gain=" + ",".join(str(g) for g in gain)
         if self.watermark is not None:
@@ -234,7 +250,7 @@ class Tests:
         seconds = frames / RATES_HZ[rate] if frames else stop_after
         self.link.arm_loss(int(seconds * RATES_HZ[rate] * mics * pc.SAMPLE_BYTES[pcm_format]))
         try:
-            reply = Reply(self.link, command, stop_after)
+            reply = Reply(self.link, command, stop_after, controls=controls)
             reply.injected = self.link.injected
         finally:
             self.link.arm_loss(0)  # Spare the resend replies.
@@ -250,7 +266,7 @@ class Tests:
                 h.get("watermark"), self.watermark))
         check(e.get("stop") != "error", "server error: %s" % e.get("error"))
         # The server's counters say where frames went, so they come first.
-        counters = ("dropped", "crc_errors", "order_errors", "fpga_dropped", "buffer_dropped")
+        counters = ("dropped", "crc_errors", "order_errors", "fpga_dropped", "buffer_dropped", "hw_drops")
         lost = ", ".join("%s %r" % (key, e.get(key)) for key in counters if e.get(key) != 0)
         check(not lost, "server counted %s (FIFO peak %r)" % (lost, e.get("max_level")))
         # Answers to the lines asked while the stream ran: 'R', or 'E' with
@@ -266,9 +282,10 @@ class Tests:
         check(e.get("frames") == reply.frames, "server sent %r frames, %d arrived" % (e.get("frames"), reply.frames))
         check(e.get("max_level", 0) < self.info["depth"], "FIFO reached %r of %d" % (e.get("max_level"),
                                                                                   self.info["depth"]))
-        if pcm_format == 0x05:
-            # 32-bit samples hold the 24-bit value << 8: a misplaced byte
-            # shows up as a nonzero low byte.
+        for key in ("device", "map_version", "format_mask", "fpga_build", "fpga_git",
+                    "build_flags", "page_mask", "sck_hz", "link_config"):
+            check(h.get(key) == self.info[key], "changed %s" % key)
+        if pcm_format == 0x05 and not h["format_mask"] & 0x100:
             for first, count, samples in capture.runs:
                 check(not any(samples[::4]), "32-bit samples in frames %d..%d have a nonzero low byte"
                       % (first, first + count - 1))
@@ -386,7 +403,7 @@ class Tests:
             row = frame(reply.capture, index)
             check(row is not None, "frame %d missing" % index)
             for k, mic in enumerate(mics):
-                out[mic].append(decode(row[k * width:(k + 1) * width], h["format"]))
+                out[mic].append(int.from_bytes(row[k * width:(k + 1) * width], "little", signed=True))
         return out
 
     def test_gain(self):
@@ -404,13 +421,13 @@ class Tests:
         for k, mic in enumerate(unwired):
             gains[mic] = trial[k % len(trial)]
         checked = 0
-        for pcm_format, gain in ((0x04, gains), (0x02, gains), (0x05, [0x0C00])):
+        for pcm_format, gain in ((0x04, gains), (0x02, gains), (0x05, [0x1001])):
             reply = self.capture(True, 4, pcm_format, None, frames, gain=gain)
             every = gain * mics if len(gain) == 1 else gain
             check(reply.header.get("gain") == every, "'H' gain %s, sent %s" % (reply.header.get("gain"), every))
             got = self.samples(reply)
             for mic in unwired:
-                want = gained(UNWIRED, every[mic], pcm_format)
+                want = gained(UNWIRED, every[mic], pcm_format, self.info["format_mask"] & 0x100)
                 wrong = [v for v in got[mic] if v != want]
                 check(not wrong, "format 0x%02x mic %d at gain 0x%04x read %d, expected %d (%d of %d samples)"
                       % (pcm_format, mic, every[mic], wrong[0] if wrong else 0, want, len(wrong), frames))
@@ -422,6 +439,57 @@ class Tests:
             return "'H' gain matched; no unwired slot to check values on"
         return "%d unwired slots at %d gains: %d samples exact in 24-, 16- and 32-bit, then back to 0 dB" % (
             len(unwired), min(len(unwired), len(trial)) + 1, checked)
+
+    def test_controls(self):
+        """Use a pulled-down input as a constant source on the production FPGA."""
+        mask = self.info.get("disconnected", 0)
+        check(mask and self.info["format_mask"] & 0x100, "requires an unwired input and native S32")
+        mask &= -mask
+        half = [UNITY // 2] * self.info["mics"]
+        full = -pc.DC_FULL_SCALE[0x05]
+
+        def run(rate, level, controls):
+            frames = 8192 * len(controls)
+            reply = self.capture(False, rate, 0x05, mask, frames, controls=controls, limit=level)
+            events = reply.capture.gain_events
+            check(reply.frames == frames and reply.end.get("stop") == "done", "incomplete controls stream")
+            check(reply.header.get("limit") == level, "limiter level not acknowledged")
+            check(0 < reply.end.get("epoch_ticks", 0) < 1 << 48, "invalid PCM epoch")
+            check(len(events) == len(controls), "missing control reply: %r" % events)
+            edge = []
+            for i, (event, request) in enumerate(zip(events, controls), 1):
+                check(event.get("id") == i and event.get("mute" if len(request) == 1 else "gain") == request[0]
+                      and event.get("ramp") == (256 if len(request) == 1 else request[1]),
+                      "incorrect control readback: %r" % event)
+                start = event.get("apply_frame", -1)
+                check((edge[-1] + 256 if edge else 0) < start < reply.frames - 256,
+                      "invalid APPLY frame: %r" % event)
+                edge.append(start)
+            samples = reply.capture.channel_values(0)
+            check(max(map(abs, samples)) <= level << 16, "limiter ceiling exceeded")
+            return samples, edge, reply.end["epoch_ticks"]
+
+        samples, edges, epoch = run(4, 32767, [(mask,), (0,), (half, 64)])
+        # An open pin can pick up transients between commands. Compare the
+        # entire transition and both plateaus immediately around each edge.
+        for start, old, new, length in zip(edges, (full, 0, full), (0, full, full // 2), (256, 256, 64)):
+            for i in range(start - 16, start + length + 16):
+                step = min(length, max(0, i - start + 1))
+                expected = old + (new - old) * step // length
+                check(samples[i] == expected, "control frame %d: %d != %d" % (i, samples[i], expected))
+
+        # A stepped gain reduction releases the limiter from a known ratio.
+        level = 20000
+        initial = (level << 14) // pc.DC_FULL_SCALE[0x02]
+        for rate, hz in enumerate(RATES_HZ):
+            samples, (start,), _ = run(rate, level, [(half, 0)])
+            step = 3_072_000 // hz
+            recovery = (16384 - initial + step - 1) // step
+            for i in range(start - 16, start + recovery + 16):
+                ratio = min(16384, initial + max(0, i - start + 1) * step)
+                expected = full * ratio // (16384 if i < start else 32768)
+                check(samples[i] == expected, "%d Hz limiter frame %d: %d != %d" % (hz, i, samples[i], expected))
+        return "epoch %d; mute/unmute/gain APPLY %s; exact limiter at 5 rates" % (epoch, edges)
 
     def test_stop(self):
         reply = self.capture(False, 4, 0x02, 0xff, 0, stop_after=1.5)
@@ -436,7 +504,7 @@ class Tests:
         return self.test_info()
 
 
-TESTS = ("info", "errors", "mask", "stream", "snapshot", "gain", "stop", "reopen")
+TESTS = ("info", "errors", "mask", "stream", "snapshot", "gain", "controls", "stop", "reopen")
 
 
 def main():
@@ -468,7 +536,8 @@ def main():
     if "mask" in wanted:
         tests.run("default mask", tests.test_default_mask)
     if "stream" in wanted:
-        for rate, pcm_format, mask in ((4, 0x05, all_mics), (4, 0x04, all_mics), (1, 0x02, 0xff),
+        for rate, pcm_format, mask in ((4, 0x05, 1), (4, 0x05, all_mics), (4, 0x04, all_mics),
+                                       (4, 0x02, all_mics), (1, 0x02, 0xff),
                                        (0, 0x04, 0x5a5a & all_mics)):
             label = "stream %d kHz %s mask 0x%x" % (RATES_HZ[rate] // 1000, pc.FORMAT_NAMES[pcm_format], mask)
             tests.run(label, lambda r=rate, f=pcm_format, m=mask: tests.test_stream(r, f, m))
@@ -478,6 +547,9 @@ def main():
             tests.run(label, lambda: tests.test_snapshot(4, 0x05, all_mics))
     if "gain" in wanted:
         tests.run("gain", tests.test_gain)
+    if "controls" in wanted and (args.only or (tests.info.get("disconnected") and
+                                               tests.info["format_mask"] & 0x100)):
+        tests.run("live S32 controls", tests.test_controls)
     if "stop" in wanted:
         tests.run("stop", tests.test_stop)
     if "reopen" in wanted:

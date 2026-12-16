@@ -1,6 +1,6 @@
 """Tests for pdm_capture.py: decoding the packets of the K230 capturer
-(pdm_array_usb.elf), its protocol-2 link fields, protocol-3 snapshot
-recovery and protocol-4 stream recovery with 'resend', files that end
+(pdm_array_usb.elf), protocol 5 CRC checks, snapshot and stream
+recovery with 'resend', files that end
 early, WAV export, per-mic gain and the command-line helpers.
 """
 
@@ -10,6 +10,7 @@ import json
 import math
 import os
 import struct
+import zlib
 import sys
 import tempfile
 import threading
@@ -32,6 +33,10 @@ GAPS = ((10, 15), (20, 21), (30, 31))
 def packet(kind, payload):
     if isinstance(payload, dict):
         payload = json.dumps(payload).encode()
+    if kind == "D":
+        head = b"PDD" + struct.pack("<I", len(payload) + 8) + payload[:8]
+        pcm = payload[8:]
+        return head + struct.pack("<I", zlib.crc32(head)) + pcm + struct.pack("<I", zlib.crc32(head + pcm))
     return b"PD" + kind.encode() + struct.pack("<I", len(payload)) + payload
 
 
@@ -68,7 +73,7 @@ def stream_reply(mics, mask, pcm_format, count, chunk):
     selected = [mic for mic in range(mics) if mask >> mic & 1]
     lost = {index for a, b in GAPS for index in range(a, b)}
     delivered = [index for index in range(count) if index not in lost]
-    data = packet("H", {"capturer": "K230", "protocol": 2, "mode": "stream", "mics": mics,
+    data = packet("H", {"capturer": "K230", "protocol": 5, "mode": "stream", "mics": mics,
                         "depth": 512, "rate": 4, "format": pcm_format,
                         "sample_bytes": pdm_capture.SAMPLE_BYTES[pcm_format], "mask": mask,
                         "frames": count})
@@ -214,7 +219,7 @@ class DecodeTest(unittest.TestCase):
         """Frames lost before the first and after the last delivered one are
         silence, and --start counts from START, not from the first frame."""
         row = 3  # one 24-bit mic
-        data = packet("H", {"capturer": "K230", "protocol": 4, "mode": "stream", "mics": 16,
+        data = packet("H", {"capturer": "K230", "protocol": 5, "mode": "stream", "mics": 16,
                             "depth": 512, "rate": 0, "format": 0x04, "sample_bytes": 3,
                             "mask": 1, "frames": 100})
         data += packet("D", struct.pack("<II", 10, 80) + b"".join(
@@ -246,7 +251,7 @@ class DecodeTest(unittest.TestCase):
 
     def test_span_without_end_is_what_arrived(self):
         capture = pdm_capture.Capture()
-        capture.add("H", json.dumps({"capturer": "K230", "protocol": 4, "mode": "stream",
+        capture.add("H", json.dumps({"capturer": "K230", "protocol": 5, "mode": "stream",
                                      "mics": 16, "depth": 512, "rate": 0, "format": 0x04,
                                      "sample_bytes": 3, "mask": 1, "frames": 0}).encode())
         capture.add("D", struct.pack("<II", 10, 2) + bytes(6))
@@ -255,10 +260,38 @@ class DecodeTest(unittest.TestCase):
 
 
 class HelperTest(unittest.TestCase):
+    def test_processing_controls(self):
+        cmd = pdm_capture.capture_command(True, 4, 4, [1], 96, fir=3, spike=0, agc=12)
+        self.assertTrue(cmd.endswith(" fir=3 spike=0 agc=12"))
+        for opts in (dict(spike=-1), dict(spike=32769), dict(fir=4), dict(agc=10)):
+            with self.assertRaises(ValueError):
+                pdm_capture.capture_command(False, 4, 4, [1], 1, **opts)
+
+    def test_physical_delays(self):
+        for bad in ("-1", "1,", "64", "1.5", "1,2,3", ""):
+            with self.assertRaises(ValueError):
+                pdm_capture.parse_delay(bad, 2)
+        taps = pdm_capture.parse_delay("0,63", 16)
+        cmd = pdm_capture.capture_command(False, 4, 4, [0], 100, channel_map=[1, 0], delay=taps)
+        self.assertTrue(cmd.endswith(" map=1,0 delay=0,63"))
+        self.assertIsNone(pdm_capture.parse_delay(None, 16))
+
+    def test_audio_options(self):
+        mapping = pdm_capture.parse_map("2,1,0", 16)
+        self.assertEqual(mapping, [2, 1, 0])
+        for value in ("0,0", "0,2", "-1,1", "0,1,2,3", ""):
+            with self.assertRaises(ValueError):
+                pdm_capture.parse_map(value, 3)
+        cmd = pdm_capture.capture_command(False, 4, 4, [0, 2], 100, dc_block=20, channel_map=mapping)
+        self.assertTrue(cmd.endswith("dc=2 map=2,1,0"))
+
     def test_arguments(self):
         self.assertEqual(pdm_capture.parse_mics("0-3,7", 16), [0, 1, 2, 3, 7])
+        self.assertEqual(pdm_capture.parse_mics(" 0 - 3 , 7 ", 16), [0, 1, 2, 3, 7])
         self.assertEqual(pdm_capture.parse_mics("all", 16), list(range(16)))
-        self.assertRaises(ValueError, pdm_capture.parse_mics, "15-16", 16)
+        self.assertEqual(pdm_capture.parse_mics(" ALL ", 16), list(range(16)))
+        for bad in ("15-16", "", "   ", "7-0", "0,7-2", "-1", "1--3", "0,", "0,,2", "abc"):
+            self.assertRaises(ValueError, pdm_capture.parse_mics, bad, 16)
         self.assertEqual(pdm_capture.mic_ranges([0, 1, 2, 3, 7, 9, 10]), "0-3,7,9-10")
         self.assertEqual([pdm_capture.parse_rate(r) for r in ("8", "16", "24000", "48")],
                          [0, 1, 2, 4])
@@ -324,7 +357,7 @@ class HelperTest(unittest.TestCase):
     def test_errors_name_absolute_offsets(self):
         # An 'info' reply stays strict; the bad byte is counted from the
         # start of the reply, not of the reader's buffer.
-        info = packet("H", {"mode": "info", "mics": 16}) + packet("E", {"stop": "info"})
+        info = packet("H", {"mode": "info", "mics": 16, "protocol": 5}) + packet("E", {"stop": "info"})
         reader = pdm_capture.PacketReader()
         self.assertEqual(len(reader.feed(info[:30])), 0)
         self.assertEqual(len(reader.feed(info[30:])), 2)
@@ -384,7 +417,7 @@ class SnapshotRecoveryTest(unittest.TestCase):
     3072 at a time) leave damaged packets that 'resend' fetches again."""
 
     FRAMES, PER_PACKET = 1024, 64
-    HEADER = {"capturer": "K230", "protocol": 3, "mode": "ram", "mics": 16, "depth": 512,
+    HEADER = {"capturer": "K230", "protocol": 5, "mode": "ram", "mics": 16, "depth": 512,
               "rate": 4, "format": 0x05, "sample_bytes": 4, "mask": 0xFFFF, "frames": 1024,
               "ram_bytes": 1 << 20}
     ROW = 64
@@ -398,7 +431,7 @@ class SnapshotRecoveryTest(unittest.TestCase):
                                     "upload_us": 1, "upload_bytes": 1}))
         if damage:
             # Packet 3 (frames 64..127) loses 1536 bytes inside; packet 8
-            # (frames 384..447) loses its header, which condemns packet 7 too.
+            # (frames 384..447) loses its header. Packet 7 has its own CRC.
             packets[3] = packets[3][:2000] + packets[3][2000 + 1536:]
             packets[8] = packets[8][:3] + packets[8][3 + 3072:]
         return b"".join(packets)
@@ -417,9 +450,9 @@ class SnapshotRecoveryTest(unittest.TestCase):
         for start in range(0, len(data), 1531):
             for kind, payload in reader.feed(data[start:start + 1531]):
                 capture.add(kind, payload)
-        self.assertEqual(capture.damaged, [(64, 64), (320, 64)])
-        self.assertEqual(capture.missing(0, self.FRAMES), [(64, 128), (320, 448)])
-        self.assertEqual(capture.usb_lost(), 64 + 128)
+        self.assertEqual(capture.damaged, [(64, 64)])
+        self.assertEqual(capture.missing(0, self.FRAMES), [(64, 128), (384, 448)])
+        self.assertEqual(capture.usb_lost(), 128)
         self.assertEqual(capture.end["stop"], "done")
 
     def test_intact_snapshot_reads_the_same(self):
@@ -434,9 +467,9 @@ class SnapshotRecoveryTest(unittest.TestCase):
             path = os.path.join(directory, "snapshot.pdmcap")
             with open(path, "wb") as save:
                 capture = pdm_capture.run_command(link, "capture mode=ram", save)
-                self.assertEqual(pdm_capture.recover(link, capture, save), 192)
+                self.assertEqual(pdm_capture.recover(link, capture, save), 128)
             self.assertEqual(link.commands[1:], ["resend first=64 frames=64",
-                                                 "resend first=320 frames=128"])
+                                                 "resend first=384 frames=64"])
             loaded = pdm_capture.Capture.load(path)
         want = self.complete().interleaved(0, self.FRAMES)
         for result in (capture, loaded):
@@ -444,7 +477,7 @@ class SnapshotRecoveryTest(unittest.TestCase):
             self.assertEqual(result.missing(0, self.FRAMES), [])
             self.assertEqual(result.interleaved(0, self.FRAMES), want)
             self.assertEqual(result.end["stop"], "done")
-            self.assertIn("host USB lost data: 2 damaged 'D' packets; 192 frames resent, "
+            self.assertIn("host USB lost data: 1 damaged 'D' packet; 128 frames resent, "
                           "0 still lost", pdm_capture.summary_lines(result))
 
     def test_refused_resend_stops_recovery(self):
@@ -457,12 +490,11 @@ class SnapshotRecoveryTest(unittest.TestCase):
         self.assertIn("resend failed: no snapshot to resend", lines)
         self.assertEqual(capture.end["stop"], "done")
 
-    def test_protocol_2_is_not_asked(self):
-        self.HEADER = dict(self.HEADER, protocol=2)
+    def test_rejects_other_protocols(self):
+        self.HEADER = dict(self.HEADER, protocol=4)
         link = FakeLink(self.reply(), self.FRAMES, self.ROW, self.PER_PACKET)
-        capture = pdm_capture.run_command(link, "capture mode=ram")
-        self.assertEqual(pdm_capture.recover(link, capture), 0)
-        self.assertEqual(link.commands, ["capture mode=ram"])
+        with self.assertRaisesRegex(pdm_capture.ProtocolError, "protocol 5"):
+            pdm_capture.run_command(link, "capture mode=ram")
 
     def test_stream_is_tolerant_too(self):
         # A stream that lost bytes inside a packet goes on from the next one.
@@ -475,7 +507,7 @@ class SnapshotRecoveryTest(unittest.TestCase):
         for kind, payload in reader.feed(data):
             capture.add(kind, payload)
         self.assertEqual(capture.damaged, [(0, 64)])
-        self.assertEqual([run[:2] for run in capture.runs], [(64, 64)])  # 128 waits for what follows.
+        self.assertEqual([run[:2] for run in capture.runs], [(64, 64), (128, 64)])
         self.assertEqual(capture.resent, [{"first": 0, "asked": 64, "frames": 0}])
 
 
@@ -486,7 +518,7 @@ def stream_packets(frames, per_packet, row, dropped=()):
     out, run = [], []
     for index in held + [None]:
         if run and (index is None or index != run[-1] + 1 or len(run) == per_packet):
-            out.append((run[0], len(run), snapshot_data(run[0], len(run), row)[15:]))
+            out.append((run[0], len(run), snapshot_data(run[0], len(run), row)[19:-4]))
             run = []
         if index is not None:
             run.append(index)
@@ -494,7 +526,7 @@ def stream_packets(frames, per_packet, row, dropped=()):
 
 
 class FakeStream:
-    """A K230 streaming over a USB link that loses bytes (protocol 4).
+    """A K230 streaming over a USB link that loses bytes.
 
     `losses` are (packet, offset, count): the link drops `count` bytes from
     `offset` into live packet `packet` (0 is 'H'), which may run on into the
@@ -510,12 +542,12 @@ class FakeStream:
     checked as the server checks it (see gains()), and 'H' reports each
     mic's gain; the samples stay as they are."""
 
-    HEADER = {"capturer": "K230", "protocol": 4, "mode": "stream", "mics": 16, "depth": 512,
+    HEADER = {"capturer": "K230", "protocol": 5, "mode": "stream", "mics": 16, "depth": 512,
               "rate": 4, "format": 0x05, "sample_bytes": 4, "mask": 0xFFFF, "frames": 0,
               "ram_bytes": 0, "history_frames": 1 << 20}
     ROW = 64
 
-    def __init__(self, frames=2048, per_packet=64, losses=(), dropped=(), protocol=4,
+    def __init__(self, frames=2048, per_packet=64, losses=(), dropped=(), protocol=5,
                  answer_after_end=None, pause_after_answer=False, resend_losses=(),
                  lost_answers=()):
         self.gain = [pdm_capture.GAIN_UNITY] * self.HEADER["mics"]
@@ -565,8 +597,6 @@ class FakeStream:
             headless = [j for j in range(k + 1, len(packets)) if starts[j] < at + count]
             if headless:
                 self.due.append(headless[-1] + 2)  # A gap, once the next packet counts.
-        if self.protocol < 4:
-            self.due = []  # Nobody will ask.
         self.chunks = [bytes(stream[i] for i in range(starts[k], starts[k + 1]) if not cut[i])
                        for k in range(len(packets))]
         self.sent_chunks = 0
@@ -586,7 +616,7 @@ class FakeStream:
         with self.lock:
             self.paused = False
             for byte in data:
-                if self.streaming and not self.line and (byte != ord("r") or self.protocol < 4):
+                if self.streaming and not self.line and byte != ord("r"):
                     self.stop()
                     continue
                 if byte != 10:
@@ -788,13 +818,13 @@ class StreamRecoveryTest(unittest.TestCase):
         self.assertEqual(capture.usb_lost(), 64)
         self.assertIn("resend failed: nothing to resend", pdm_capture.summary_lines(capture))
 
-    def test_protocol_3_stream_is_not_asked(self):
-        fake = FakeStream(frames=1024, losses=[(5, 2000, 1536)], protocol=3)
-        capture, loaded, recovered = self.record(fake)
-        self.assertEqual(fake.commands, ["capture mode=stream rate=4 format=0x05"])
-        self.assertEqual((capture.damaged, recovered, capture.usb_lost()), ([(256, 64)], 0, 64))
-        self.assertIn("host USB lost data: 1 damaged 'D' packet; 0 frames resent, 64 still lost",
-                      pdm_capture.summary_lines(loaded))
+    def test_corrupt_index_does_not_request_untrusted_frames(self):
+        data = bytearray(packet("D", struct.pack("<II4h", 0, 4, 0, 1, 2, 3)))
+        data[7] ^= 128
+        reader = pdm_capture.PacketReader()
+        reader.configure(dict(mode="stream", mask=1, sample_bytes=2, protocol=5))
+        self.assertEqual(reader.feed(data + packet("E", {"next": 4}))[0][0], "E")
+        self.assertEqual(reader.damaged, [])
 
     def test_stop_after_an_answer(self):
         # The host stops once the first 'R' is in; the stop byte is a
@@ -891,6 +921,19 @@ class GainTest(unittest.TestCase):
         for gains in ([65536], [-1]):
             self.assertRaises(ValueError, self.command, gains)
 
+    def test_fpga_controls(self):
+        args = (False, 4, 4, [1, 15], 48000)
+        command = pdm_capture.capture_command(*args, mute=2, limit=8192, phase=0x97)
+        self.assertIn("mute=0x2 limit=8192 phase=0x97", command)
+        self.assertIn("limit=32767", pdm_capture.capture_command(*args, limit=32767))
+        for bad in (dict(limit=-1), dict(limit=32768), dict(phase=0xa8), dict(phase=0x54),
+                    dict(phase=0x188), dict(mute=1 << 32)):
+            self.assertRaises(ValueError, pdm_capture.capture_command, *args, **bad)
+        header = {"mics": 16, "audio_caps": 0x2000}
+        self.assertEqual(pdm_capture.live_mute_command(header, 1, 2), b"mute 1 0x2\n")
+        self.assertRaises(ValueError, pdm_capture.live_mute_command, header, 1, 65536)
+        self.assertRaises(ValueError, pdm_capture.live_mute_command, {"mics": 16}, 1, 0)
+
     def test_gain_text(self):
         gains = [4096] * 16
         gains[1], gains[2], gains[3], gains[6] = 8192, 0, 8192, 2048
@@ -967,11 +1010,11 @@ class TruncatedFileTest(unittest.TestCase):
         data = b"".join(FakeStream().live("done")[:20])
         path = self.write(data[:-1000])
         capture = pdm_capture.Capture.load(path)
-        self.assertEqual(capture.truncated, 4111 - 1000)
+        self.assertEqual(capture.truncated, 4119 - 1000)
         self.assertEqual(capture.frame_range(), (0, 18 * 64))  # Packet 18 has no follower.
         self.assertEqual(capture.missing(0, 18 * 64), [])
         lines = pdm_capture.summary_lines(capture)
-        self.assertIn("the file ends early, before the capture's 'E' packet: the last 3111 bytes "
+        self.assertIn("the file ends early, before the capture's 'E' packet: the last 3119 bytes "
                       "are part of a packet, left out", lines)
         self.assertIn("frames 0 to 1151 (0.024 s), 1152 delivered; stopped: ?", lines)
         with contextlib.redirect_stdout(io.StringIO()):
@@ -993,7 +1036,7 @@ class TruncatedFileTest(unittest.TestCase):
         capture = pdm_capture.Capture.load(self.write(b"".join(packets)[:-5]))
         self.assertEqual(capture.damaged, [(128, 64)])
         self.assertEqual(capture.usb_lost(), 64)
-        self.assertEqual(capture.truncated, 4106)
+        self.assertEqual(capture.truncated, 4114)
 
     def test_complete_file_is_not_truncated(self):
         capture = pdm_capture.Capture.load(self.write(b"".join(FakeStream(frames=256).live("done"))))
@@ -1002,10 +1045,38 @@ class TruncatedFileTest(unittest.TestCase):
 
 
 class K230ProtocolTest(unittest.TestCase):
+    def test_spliced_packet_and_out_of_order_resend(self):
+        def data(a):
+            return packet("D", struct.pack("<II4h", a, 4, *range(a, a + 4)))
+
+        header = packet("H", dict(self.HEADER, mask=1))
+        end = packet("E", dict(stop="done", frames=12, next=12))
+        # Remove one packet's worth of bytes across a boundary. Packet
+        # length and the next header are still plausible, but PCM is wrong.
+        for offset in (19, 23):
+            broken = header + data(0)[:offset] + data(4)[offset:] + data(8) + end
+            partial = self.load(broken)
+            self.assertEqual(partial.damaged, [(0, 4)])
+            self.assertEqual(partial.usb_lost(), 8)
+            self.assertEqual(partial.channel_values(0), [8, 9, 10, 11])
+            result = self.load(broken + data(4) + data(0) + packet("E", dict(stop="resent", frames=8)))
+            self.assertEqual(result.usb_lost(), 0)
+            self.assertEqual(result.channel_values(0), list(range(12)))
+            self.assertEqual(result.interleaved(0, 12), struct.pack("<12h", *range(12)))
+
+    def test_payload_and_crc_bit_flips(self):
+        header = packet("H", dict(self.HEADER, mask=1))
+        for offset in (19, -1):
+            damaged = bytearray(packet("D", struct.pack("<IIh", 0, 1, 123)))
+            damaged[offset] ^= 1
+            c = self.load(header + damaged + packet("E", dict(stop="done", frames=1, next=1)))
+            self.assertEqual(c.damaged, [(0, 1)])
+            self.assertEqual(c.held(), 0)
+
     """Protocol 2, as the K230 capturer (pdm_array_usb.elf) speaks it: 'S'
     status packets, link fields in 'H', and link totals in 'E'."""
 
-    HEADER = {"capturer": "K230", "firmware": "k230-pdm-array", "protocol": 2,
+    HEADER = {"capturer": "K230", "firmware": "k230-pdm-array", "protocol": 5,
               "link": "usb-hs-cdc", "link_bytes_per_s": 12_000_000, "mode": "stream",
               "device": 209, "mics": 16, "depth": 512, "rate": 4, "format": 0x02,
               "sample_bytes": 2, "mask": 0x3, "frames": 0, "ram_bytes": 0}

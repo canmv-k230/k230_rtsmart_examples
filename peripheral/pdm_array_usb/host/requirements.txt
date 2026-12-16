@@ -1,0 +1,8 @@
+pyserial>=3.5
+# Calibration, GUI and offline analysis
+numpy>=2.0
+# Offline analysis and GUI Monitor / Voice Enhance playback
+scipy>=1.13
+# pdm_capture_gui.py only
+PyQt6>=6.5
+pyqtgraph>=0.13

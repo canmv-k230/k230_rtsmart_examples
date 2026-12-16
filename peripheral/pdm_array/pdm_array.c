@@ -1,11 +1,12 @@
 /* Capture from the PDM microphone array, print per-channel levels and the
  * driver's loss counters, and optionally save a .pdmcap file for the host
- * tools in ../pdm_array_usb (pdm_capture.py, pdm_capture_gui.py) or one WAV
+ * tools in ../pdm_array_usb/host (pdm_capture.py, pdm_capture_gui.py) or one WAV
  * file per mic. The HAL returns interleaved frames; splitting them into
  * channels happens here, as in the MATRIX HAL and ESP-SR examples.
  */
 #include <errno.h>
 #include <inttypes.h>
+#include <math.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -14,6 +15,7 @@
 #include <unistd.h>
 
 #include "drv_pdm_array.h"
+#include "acceptance.h"
 
 static const uint32_t rate_codes[] = {8000, 16000, 24000, 32000, 48000}; /* .pdmcap "rate" */
 
@@ -73,7 +75,7 @@ static const struct format {
     {"s32", DRV_PDM_ARRAY_FMT_S32, 0x05, 4, 4},
 };
 
-/* A sample on the 24-bit filter scale (DC full scale +-4,000,000). */
+/* A sample on the 24-bit filter scale (DC full scale +/-8,000,000). */
 static int32_t sample24(const struct format *f, const uint8_t *p)
 {
     switch (f->format) {
@@ -89,20 +91,26 @@ static int32_t sample24(const struct format *f, const uint8_t *p)
 static void print_levels(const struct format *f, const drv_pdm_array_stream_t *s, const uint8_t *pcm,
                          uint32_t frames)
 {
-    printf("mic      mean    min..max (24-bit scale; an unwired lane reads -4000000)\n");
+    uint32_t skip = frames >= s->rate ? s->rate / 4 : 0;
+    printf("mic      mean    min..max (24-bit scale), AC RMS dBFS (skip %u frames)\n", skip);
     for (uint32_t ch = 0, mic = 0; ch < s->channels; ch++, mic++) {
         int64_t sum = 0;
+        double energy = 0;
         int32_t lo = INT32_MAX, hi = INT32_MIN;
 
         while (!(s->channel_mask & (UINT32_C(1) << mic)))
             mic++;
-        for (uint32_t i = 0; i < frames; i++) {
+        for (uint32_t i = skip; i < frames; i++) {
             int32_t v = sample24(f, pcm + (size_t)i * s->frame_bytes + ch * f->word_bytes);
             sum += v;
+            energy += (double)v * v;
             lo = v < lo ? v : lo;
             hi = v > hi ? v : hi;
         }
-        printf("%3" PRIu32 " %9" PRId64 " %9" PRId32 "..%" PRId32 "\n", mic, sum / frames, lo, hi);
+        double mean = (double)sum / (frames - skip);
+        double power = energy / (frames - skip) - mean * mean;
+        printf("%3u %9.2f %9d..%d %.2f\n", mic, mean, lo, hi,
+               power > 0 ? 10 * log10(power / (8000000.0 * 8000000.0)) : -INFINITY);
     }
 }
 
@@ -126,7 +134,7 @@ static bool packet(FILE *out, char type, const void *payload, uint32_t len)
  * pdm_array_usb sends. */
 static int save_pdmcap(const char *path, const struct format *f, const drv_pdm_array_info_t *info,
                        const drv_pdm_array_stream_t *s, uint32_t rate_code, uint32_t asked, const struct capture *c,
-                       const drv_pdm_array_stats_t *st)
+                       const drv_pdm_array_stats_t *st, uint32_t dc_mode)
 {
     unsigned row_bytes = s->channels * f->sample_bytes;
     uint32_t end = capture_end(c);
@@ -141,10 +149,14 @@ static int save_pdmcap(const char *path, const struct format *f, const drv_pdm_a
         return -1;
     }
     n = snprintf(json, sizeof(json),
-                 "{\"firmware\":\"k230-pdm-array\",\"mode\":\"ram\",\"device\":209,"
+                 "{\"firmware\":\"k230-pdm-array\",\"mode\":\"ram\",\"device\":%u,"
+                 "\"map_version\":%u,\"format_mask\":%u,\"fpga_build\":\"%08x\","
+                 "\"fpga_git\":\"%08x\",\"build_flags\":%u,\"page_mask\":%u,\"audio_caps\":%u,"
                  "\"mics\":%" PRIu32 ",\"depth\":%" PRIu32 ",\"rate\":%" PRIu32 ",\"format\":%u,"
-                 "\"sample_bytes\":%u,\"mask\":%" PRIu32 ",\"frames\":%" PRIu32 "}",
-                 info->mics, info->fifo_depth, rate_code, f->pdmcap_code, f->sample_bytes, s->channel_mask, asked);
+                 "\"sample_bytes\":%u,\"mask\":%" PRIu32 ",\"frames\":%" PRIu32 ",\"dc\":%u}",
+                 info->device_id, info->map_version, info->format_mask, info->build_id,
+                 info->git_hash, info->build_flags, info->page_mask, info->audio_caps,
+                 info->mics, info->fifo_depth, rate_code, f->pdmcap_code, f->sample_bytes, s->channel_mask, asked, dc_mode);
     ok = n > 0 && (size_t)n < sizeof(json) && packet(out, 'H', json, n);
     for (uint32_t r = 0; ok && r < c->run_count; r++) {
         uint8_t run[8];
@@ -161,9 +173,9 @@ static int save_pdmcap(const char *path, const struct format *f, const drv_pdm_a
     /* "dropped" counts the indices skipped, as pdm_array_usb's does. */
     n = snprintf(json, sizeof(json),
                  "{\"stop\":\"frames\",\"frames\":%" PRIu32 ",\"next\":%" PRIu32 ",\"dropped\":%" PRIu32
-                 ",\"crc_errors\":%" PRIu64 ",\"header_errors\":0,\"order_errors\":0,\"fill_errors\":0,"
+                 ",\"crc_errors\":%" PRIu64 ",\"header_errors\":0,\"order_errors\":%" PRIu32 ",\"fill_errors\":0,"
                  "\"overrun\":%d,\"max_level\":%" PRIu32 "}",
-                 c->frames, end, end - c->frames, st->bad_frames, st->fpga_dropped != 0, st->max_fifo_level);
+                 c->frames, end, end - c->frames, st->bad_frames, st->order_errors, st->fpga_dropped != 0, st->max_fifo_level);
     ok = ok && n > 0 && (size_t)n < sizeof(json) && packet(out, 'E', json, n);
     if (fclose(out) || !ok) {
         fprintf(stderr, "Could not write %s\n", path);
@@ -269,7 +281,9 @@ static int save_wavs(const char *prefix, const drv_pdm_array_stream_t *s, const 
 static void usage(const char *program)
 {
     printf("Usage: %s [-d array] [-r Hz] [-f s16|s24|s32] [-m mic_mask] [-n frames] [-o file.pdmcap]\n"
-           "       [-w wav_prefix]\n"
+           "       [-w wav_prefix] [-D 0|1|2|3] (DC: bypass/10/20/80 Hz)\n"
+           "       -T vector_file (diagnostic FPGA) or -P population_mask (live soak, no files)\n"
+           "       -G live gain test (16-channel diagnostic FPGA, accepts -r and -f)\n"
            "Defaults: array 0, 16000 Hz, s24, all mics, one second of frames.\n"
            "-w writes one WAV file per mic, <wav_prefix>NN.wav.\n",
            program);
@@ -298,11 +312,29 @@ int main(int argc, char **argv)
     drv_pdm_array_stats_t st;
     uint32_t id = 0, frames = 0, rate_code, end;
     const char *path = NULL, *wav_prefix = NULL;
+    const char *vectors = NULL;
+    bool gain_test = false;
+    uint32_t population = 0;
+    drv_pdm_array_options_t options = {0};
     struct capture c = {0};
     int opt, ret, rc = EXIT_FAILURE;
 
-    while ((opt = getopt(argc, argv, "d:r:f:m:n:o:w:h")) != -1) {
+    while ((opt = getopt(argc, argv, "d:r:f:m:n:o:w:T:P:D:Gh")) != -1) {
         switch (opt) {
+        case 'G':
+            gain_test = true;
+            break;
+        case 'D':
+            if (parse_u32(optarg, &options.dc_mode) || options.dc_mode > 3)
+                goto invalid;
+            break;
+        case 'T':
+            vectors = optarg;
+            break;
+        case 'P':
+            if (parse_u32(optarg, &population) || !population)
+                goto invalid;
+            break;
         case 'd':
             if (parse_u32(optarg, &id))
                 goto invalid;
@@ -341,7 +373,8 @@ int main(int argc, char **argv)
             goto invalid;
         }
     }
-    if (optind != argc)
+    if (optind != argc || ((vectors || population || gain_test) && (path || wav_prefix || options.dc_mode)) ||
+        ((vectors || gain_test) && (population || frames || cfg.channel_mask)) || (vectors && gain_test))
         goto invalid;
     for (rate_code = 0; rate_code < sizeof(rate_codes) / sizeof(rate_codes[0]) && rate_codes[rate_code] != cfg.rate;
          rate_code++)
@@ -361,12 +394,28 @@ int main(int argc, char **argv)
         fprintf(stderr, "array info: %s\n", strerror(-ret));
         goto out;
     }
+    printf("device=%04x map=%u format_mask=%04x build=%08x git=%08x flags=%x pages=%04x SCK=%u link=%04x\n",
+           info.device_id, info.map_version, info.format_mask, info.build_id,
+           info.git_hash, info.build_flags, info.page_mask, info.sck_hz, info.link_config);
     printf("PDM array %" PRIu32 ": %" PRIu32 " mics, FIFO %" PRIu32 " frames, rates", id, info.mics, info.fifo_depth);
     for (uint32_t i = 0; i < info.rate_count; i++)
         printf(" %" PRIu32, info.rates[i]);
     printf(" Hz\n");
 
-    if ((ret = drv_pdm_array_start(inst, &cfg, &stream))) {
+    if (vectors || population || gain_test) {
+        ret = gain_test ? pdm_check_gain(inst, &info, &cfg) :
+              vectors ? pdm_check_vectors(inst, &info, vectors) :
+                        pdm_check_live(inst, &info, &cfg, frames, population);
+        if (ret)
+            fprintf(stderr, "FAIL: %s (%d)\n", strerror(-ret), ret);
+        else {
+            printf("PASS: %s\n", gain_test ? "HAL gain" : vectors ? "digital vectors" : "live stream");
+            rc = EXIT_SUCCESS;
+        }
+        goto out;
+    }
+
+    if ((ret = drv_pdm_array_start_ext(inst, &cfg, options.dc_mode ? &options : NULL, &stream))) {
         fprintf(stderr, "start at %" PRIu32 " Hz, %s, mask 0x%" PRIx32 ": %s\n", cfg.rate, f->name, cfg.channel_mask,
                 strerror(-ret));
         goto out;
@@ -405,11 +454,11 @@ int main(int argc, char **argv)
     if (end != c.frames)
         printf("indices 0..%" PRIu32 ": %" PRIu32 " frames missing in %" PRIu32 " gap(s)\n", end - 1, end - c.frames,
                c.run_count - (c.runs[0].first == 0));
-    if (path && save_pdmcap(path, f, &info, &stream, rate_code, frames, &c, &st))
+    if (path && save_pdmcap(path, f, &info, &stream, rate_code, frames, &c, &st, options.dc_mode))
         goto out;
     if (wav_prefix && save_wavs(wav_prefix, &stream, &c))
         goto out;
-    if (end != c.frames || st.fpga_dropped || st.bad_frames || st.buffer_dropped) {
+    if (end != c.frames || st.fpga_dropped || st.bad_frames || st.buffer_dropped || st.order_errors) {
         printf("FAIL: frames were lost\n");
         goto out;
     }

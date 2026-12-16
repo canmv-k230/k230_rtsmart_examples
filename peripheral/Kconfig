@@ -115,8 +115,8 @@ if RTSMART_ENABLE_PERIPHERAL_EXAMPLES
         default n
         help
             Serve the PDM microphone array over the USB serial port
-            /dev/ttyGS0 to the host tools beside its source in
-            pdm_array_usb/ (pdm_capture.py, pdm_capture_gui.py). Needs a
+            /dev/ttyGS0 to the tools in pdm_array_usb/host/
+            (pdm_capture.py, pdm_capture_gui.py). Needs a
             kernel with BSP_USING_PDM_ARRAY and a USB device configuration
             with CDC.
 

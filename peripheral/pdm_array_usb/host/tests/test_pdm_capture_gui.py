@@ -7,6 +7,7 @@ import json
 import os
 import shutil
 import struct
+import zlib
 import sys
 import tempfile
 import threading
@@ -39,6 +40,10 @@ if gui is not None:
 
 
 def packet(kind, payload):
+    if kind == "D":
+        head = b"PDD" + struct.pack("<I", len(payload) + 8) + payload[:8]
+        pcm = payload[8:]
+        return head + struct.pack("<I", zlib.crc32(head)) + pcm + struct.pack("<I", zlib.crc32(head + pcm))
     return b"PD" + kind.encode() + struct.pack("<I", len(payload)) + payload
 
 
@@ -56,8 +61,8 @@ def scaled(value, gain, pcm_format):
 
 
 class FakeK230:
-    """Speaks the K230 capture server's protocol (pdm_array_usb.elf, protocol
-    2): link fields in 'H', 'S' status packets while capturing, and link
+    """Speaks the K230 capture server's protocol: link fields in 'H',
+    'S' status packets while capturing, and link
     totals in 'E'. Frames 2400-2459 are dropped, as an overrun would, and
     frame 3000 fails its CRC: the K230 drops it too and counts it. A
     capture's gain= token sets each mic's gain, checked as the server checks
@@ -65,7 +70,7 @@ class FakeK230:
 
     GAP = (2400, 2460)
     CRC = 3000
-    LINK = {"capturer": "K230", "protocol": 2, "link": "usb-hs-cdc",
+    LINK = {"capturer": "K230", "protocol": 5, "link": "usb-hs-cdc",
             "link_bytes_per_s": 12_000_000}
     MICS = 16
 
@@ -103,6 +108,16 @@ class FakeK230:
             self.job = {"mode": settings["mode"], "rate": int(settings["rate"]), "format": fmt,
                         "mask": int(settings["mask"], 0), "frames": int(settings["frames"]),
                         "next": 0, "sent": 0, "gain": gain}
+            if "dc" in settings:
+                self.job["dc"] = int(settings["dc"])
+            if "map" in settings:
+                sources = pc.parse_map(settings["map"], self.MICS)
+                self.job["map"] = sources + list(range(len(sources), self.MICS))
+            if settings.get("exclude") == "1":
+                self.job["disconnected"] = 0xff40
+                for slot, source in enumerate(self.job.get("map", range(self.MICS))):
+                    if self.job["disconnected"] >> source & 1:
+                        self.job["mask"] &= ~(1 << slot)
             header = dict(self.job, mics=self.MICS, depth=512, sample_bytes=pc.SAMPLE_BYTES[fmt],
                           ram_bytes=64 << 20 if settings["mode"] == "ram" else 0, **self.LINK)
             self.out += packet("H", json.dumps(header).encode())
@@ -126,8 +141,9 @@ class FakeK230:
             return values * self.MICS, None
         return values + [4096] * (self.MICS - len(values)), None
 
-    def sample(self, job, mic, index):
-        """Mic `mic`'s sample of frame `index` as sent, its gain applied."""
+    def sample(self, job, slot, index):
+        """Sample at the output slot with its source mic's gain applied."""
+        mic = job["map"][slot] if "map" in job else slot
         width = pc.SAMPLE_BYTES[job["format"]]
         value = scaled(sample_value(mic, index, job["format"]), job["gain"][mic], job["format"])
         return (value & (1 << 8 * width) - 1).to_bytes(width, "little")
@@ -184,7 +200,6 @@ class FakeK230Resend(FakeK230):
     'D' packet of a snapshot, and 'resend' sends the frames again, without
     the ones the capturer never had."""
 
-    LINK = dict(FakeK230.LINK, protocol=3)
 
     def command(self, line):
         if not line.startswith("resend"):
@@ -228,7 +243,6 @@ class FakeK230Stream(FakeK230Resend):
     'D' packets and 'R'. Bursts wait for the host's lines (HOLD) so the
     answers land mid-stream as they do at full rate."""
 
-    LINK = dict(FakeK230.LINK, protocol=4)
     HOLD = {3: 1, 5: 2, 8: 5}  # Burst: resend lines the host must have sent first.
 
     def __init__(self, port=None):
@@ -236,8 +250,15 @@ class FakeK230Stream(FakeK230Resend):
         self.burst = 0
         self.lines = 0
         self.waits = 0
+        self.bus = threading.Lock()
 
     def write(self, data):
+        # LinkReader runs on another thread. Queue each complete reply
+        # before it can produce (and deliberately damage) the next burst.
+        with self.bus:
+            self._write(data)
+
+    def _write(self, data):
         for byte in data:
             if self.job is not None and (self.line or byte == ord("r")):
                 if byte != 10:
@@ -245,18 +266,18 @@ class FakeK230Stream(FakeK230Resend):
                     continue
                 fields = dict(part.split("=") for part in self.line.decode().split()[1:])
                 self.line = b""
-                self.lines += 1
                 self.out += self.resent(int(fields["first"]), int(fields["frames"]), "R", {})
+                self.lines += 1
             else:
                 super().write(bytes([byte]))
 
     def read(self, size):
-        if not self.out and self.job is not None and self.lines < self.HOLD.get(self.burst, 0) \
-                and self.waits < 2000:
+        with self.bus:
+            if self.out or self.job is None or self.lines >= self.HOLD.get(self.burst, 0) or self.waits >= 2000:
+                return super().read(size)
             self.waits += 1  # The host has not asked yet.
-            time.sleep(0.001)
-            return b""
-        return super().read(size)
+        time.sleep(0.001)
+        return b""
 
     def produce(self):
         self.snapshot = job = self.job
@@ -280,6 +301,54 @@ class FakeK230Stream(FakeK230Resend):
 
 @unittest.skipIf(gui is None, "needs PyQt6 and numpy (.venv)")
 class TrackStoreTest(unittest.TestCase):
+    def test_fixed_playback_gain_preserves_level_differences(self):
+        store = gui.TrackStore({"mask": 1, "rate": 4, "format": 4, "sample_bytes": 3})
+        store.data = np.array([[90000], [110000], [-1000], [1000]], dtype=np.int32)
+        original = store.data.copy()
+        mix = gui.Player.mix_pcm
+        loud = mix(store, 0, 2, [0], "raw", 0)
+        quiet = mix(store, 2, 4, [0], "raw", 0)
+        self.assertEqual((loud.max(), quiet.max()), (82, 8))
+        np.testing.assert_array_equal(mix(store, 2, 4, [0], "raw", 20), loud)
+        normalized = mix(store, 0, 2, [0], "normalize", 0)
+        self.assertEqual(normalized.max(), round(0.9 * 32767))
+        np.testing.assert_array_equal(normalized, mix(store, 2, 4, [0], "normalize", 20))
+        np.testing.assert_array_equal(store.data, original)
+
+    def test_playback_gaps_selection_and_physical_stereo(self):
+        store = gui.TrackStore({"mask": 7, "map": [1, 0, 2], "rate": 4, "format": 4, "sample_bytes": 3})
+        data = np.tile([10000, -10000], 9600)
+        store.data = np.column_stack((data + 5000, data * 2, data * 30)).astype(np.int32)
+        store.missing = [(0, 100), (5000, 8000), (16000, 19200)]
+        for a, b in store.missing:
+            store.data[a:b] = 0
+        original = store.data.copy()
+        for mode in ("raw", "normalize", "voice", "monitor"):
+            pcm = gui.Player.mix_pcm(store, 500, 17000, [0, 1], mode)
+            self.assertEqual(pcm.shape, (16500, 2))
+            self.assertGreater(np.max(pcm), 0)
+            np.testing.assert_allclose(pcm[:, 0], pcm[:, 1].astype(float) * 2, atol=1)
+            self.assertFalse(pcm[4500:7500].any())
+            self.assertFalse(pcm[15500:].any())
+            mono = gui.Player.mix_pcm(store, 7000, 12500, [1], mode)
+            self.assertFalse(mono[:1000].any())
+            np.testing.assert_array_equal(mono[:, 0], mono[:, 1])
+        np.testing.assert_array_equal(store.data, original)
+
+    def test_monitor_skips_disconnected_physical_mics_and_existing_highpass(self):
+        store = gui.TrackStore({"mask": 3, "map": [1, 0], "disconnected": 2, "dc": 3,
+                                "rate": 4, "format": 4, "sample_bytes": 3})
+        tone = np.sin(2 * np.pi * 20 * np.arange(48000) / 48000)
+        store.data = np.column_stack((tone * 2e6, tone * 40000)).astype(np.int32)
+        pcm = gui.Player.mix_pcm(store, 0, 48000, [0, 1], "monitor", 23)
+        np.testing.assert_array_equal(pcm[:, 0], pcm[:, 1])
+        self.assertAlmostEqual(pcm.max(), 32767 * .01 * 10 ** (23 / 20), delta=1)
+        with self.assertRaisesRegex(ValueError, "No connected"):
+            gui.Player.mix_pcm(store, 0, 48000, [0], "monitor", 23)
+        store.dc_block = 0
+        filtered = gui.Player.mix_pcm(store, 0, 48000, [0, 1], "monitor", 23)
+        self.assertLess(filtered[5000:].max(), pcm.max() / 10)
+
     def test_matches_decoder_in_every_width(self):
         for pcm_format in (0x02, 0x04, 0x05):
             capture = gui.make_demo_capture(0.5, 4, pcm_format, (0, 3, 9))
@@ -419,6 +488,87 @@ class ViewTest(unittest.TestCase):
         self.window.resize(1200, 800)
         self.window.show_capture(gui.make_demo_capture(0.5), None)
 
+    def test_playback_defaults_to_fixed_gain(self):
+        w = self.window
+        self.assertEqual(w.playback_mode.currentData(), "raw")
+        self.assertEqual(w.playback_group.checkedAction().data(), "raw")
+        self.assertEqual(w.playback_gain.value(), 0)
+        w.playback_gain.setValue(18)
+        w.playback_mode.setCurrentText("Normalize")
+        self.assertEqual(w.playback_group.checkedAction().data(), "normalize")
+        self.assertFalse(w.playback_gain.isEnabled())
+        w.playback_group.actions()[2].trigger()
+        self.assertEqual(w.playback_mode.currentData(), "voice")
+        self.assertFalse(w.playback_gain.isEnabled())
+        with mock.patch.object(w.player, "play", return_value=False) as play:
+            w.toggle_play()
+            self.assertEqual(play.call_args.args[4], "voice")
+        w.playback_group.actions()[0].trigger()
+        self.assertTrue(w.playback_gain.isEnabled())
+        self.assertEqual(w.playback_gain.value(), 18)
+        w.playback_mode.setCurrentText("Monitor")
+        self.assertEqual(w.playback_gain.value(), 23)
+        w.playback_gain.setValue(12)
+        w.playback_mode.setCurrentText("Raw")
+        self.assertEqual(w.playback_gain.value(), 18)
+        w.playback_mode.setCurrentText("Monitor")
+        self.assertEqual(w.playback_gain.value(), 12)
+
+    def test_spectrum_selection_hold_and_swap(self):
+        w = self.window
+        d = w.spectrum_dock
+        self.assertFalse(d.timer.isActive())
+        w.store.header["disconnected"] = 1 << w.store.channels[1]
+        d.refresh()
+        self.assertNotIn(w.store.channels[1], d.mics)
+        first = d.result
+        d.hold.setChecked(True)
+        w.view.selection = (1000, 1100)
+        d.refresh()
+        self.assertIs(d.result, first)
+        d.hold.setChecked(False)
+        self.assertIsNone(d.result)
+        self.assertFalse(d.peak.isEnabled())
+        w.view.selection = None
+        w.view.cursor = 18000
+        d.refresh()
+        self.assertEqual(d.span, (0, 18000))
+        pair = d.mic.currentData(), d.ref.currentData()
+        d.ref.setCurrentIndex(d.mic.currentIndex())
+        self.assertEqual((d.ref.currentData(), d.mic.currentData()), pair)
+        d.tabs.setCurrentIndex(1)
+        self.assertGreater(len(d.result.history), 0)
+        d.peak.click()
+        self.assertEqual(d.probe.value(), d.result.hz[np.argmax(d.result.dbfs[d.mic.currentIndex()])])
+        d.tabs.setCurrentIndex(2)
+        self.assertFalse(d.image.isVisible())
+        w.show_capture(gui.make_demo_capture(.5, 0, 4, (7,)), None)
+        d.refresh()
+        self.assertEqual(d.mics, [7])
+        self.assertFalse(d.tabs.isTabEnabled(2))
+        self.assertEqual(d.tabs.currentIndex(), 0)
+        self.assertEqual(d.probe.maximum(), 4000)
+
+    def test_shared_vertical_scale_preserves_gain_ratios(self):
+        w = self.window
+        s = w.store
+        s.lo.fill(0)
+        s.hi.fill(0)
+        s.lo[:3], s.hi[:3] = [100, -200, -10000], [300, 200, 10000]
+        s.header["disconnected"] = 1 << s.channels[2]
+
+        def span(track):
+            lo, hi = w.canvas.y_range(track)
+            return hi - lo
+
+        self.assertAlmostEqual(span(0), 448)
+        self.assertAlmostEqual(span(1), span(0))
+        self.assertGreater(span(2), span(0))
+        w.scale_group.actions()[1].trigger()
+        self.assertAlmostEqual(span(1), 2 * span(0))
+        w.scale_group.actions()[2].trigger()
+        self.assertAlmostEqual(span(0), 2.12 * s.full_scale)
+
     def test_choose_tracks_to_play(self):
         w, mods = self.window, gui.Qt.KeyboardModifier
         self.assertEqual(w.playing_tracks(), list(range(8)))
@@ -466,6 +616,7 @@ class ViewTest(unittest.TestCase):
         self.app.processEvents()
         bar = w.scroll.verticalScrollBar()
         self.assertGreater(bar.maximum(), 100)
+        w.fit()  # Fit the actual offscreen viewport after the track resize.
         w.zoom(0.25, gui.PANEL_W + w.plot_width() / 2)  # Room to pan both ways.
         t0, spp, top = w.view.t0, w.view.spp, bar.value()
         self.assertEqual(canvas.contextMenuPolicy(), gui.Qt.ContextMenuPolicy.PreventContextMenu)
@@ -570,6 +721,27 @@ class WriterTest(unittest.TestCase):
     def read(self, path):
         with open(path, "rb") as f:
             return f.read()
+
+    def test_monitor_export_matches_selection_and_limits_peaks(self):
+        w = self.window
+        w.playback_mode.setCurrentText("Monitor")
+        w.playback_gain.setValue(40)
+        w.view.selection = (500, 12500)
+        w.chosen = {0, 1}
+        original = w.store.data.copy()
+        path = os.path.join(self.scratch, "monitor.wav")
+        with mock.patch.object(gui.QFileDialog, "getSaveFileName", return_value=(path, "")):
+            w.export_mix_act.trigger()
+            w.playback_mode.setCurrentText("Raw")
+            self.finish()
+        with gui.wave.open(path, "rb") as wav:
+            self.assertEqual(wav.getparams()[:4], (2, 2, w.store.rate, 12000))
+            data = wav.readframes(12000)
+        expected = gui.Player.mix_pcm(w.store, 500, 12500, [0, 1], "monitor", 40)
+        self.assertEqual(data, expected.tobytes())
+        self.assertLessEqual(np.abs(expected).max(), round(32767 * 10 ** (-1 / 20)))
+        self.assertGreater(np.abs(expected).max(), 20000)
+        np.testing.assert_array_equal(original, w.store.data)
 
     def test_export_matches_write_wav(self):
         w = self.window
@@ -878,7 +1050,13 @@ class RecordTest(unittest.TestCase):
         self.assertEqual(messages, ["this FPGA image has 16 mics (0-15)"])
 
     def test_stop_while_recording(self):
-        window = self.make_window()
+        class UntilStopped(FakeK230):
+            def produce(self):
+                # Keep the capture open without flooding the GUI event loop.
+                if self.job["next"] < 4800 or self.stopped:
+                    super().produce()
+
+        window = self.make_window(UntilStopped)
         window.record()
         self.wait(window, lambda: window.store is not None and window.store.length >= 4800)
         self.assertTrue(window.view.follow)
@@ -897,6 +1075,18 @@ class RecordTest(unittest.TestCase):
         window.gain_button.click()
         self.assertIsNotNone(window.gain_editor)
         return window.gain_editor
+
+    def test_all_mics_edit_accepts_without_separate_set_all(self):
+        w = self.make_window()
+        dialog = self.open_gains(w)
+        dialog.all_box.setValue(6.02)
+        dialog.accept()
+        self.assertEqual(w.gains, [8192] * 32)
+        dialog = self.open_gains(w)
+        self.assertEqual(dialog.all_box.value(), 6.02)
+        dialog.boxes[1].setValue(0)
+        dialog.accept()
+        self.assertEqual(w.gains[:3], [8192, 4096, 8192])
 
     def test_gain_dialog_sets_the_capture(self):
         window = self.make_window()
@@ -952,6 +1142,217 @@ class RecordTest(unittest.TestCase):
         finally:
             os.remove(window.path)
 
+    def test_delays_follow_physical_inputs(self):
+        window = self.make_window()
+        for count in (16, 32):
+            info = {"flash": {"delay": list(range(count))}}
+            routing = gui.RoutingDialog(window, count, 0, [1, 0], info, False)
+            dialog = gui.DelayDialog(routing)
+            self.assertFalse(dialog.spins[0].isEnabled())
+            self.assertEqual(dialog.values(), list(range(count)))
+            dialog.override.setChecked(True)
+            dialog.zero.click()
+            dialog.spins[1].setValue(63)
+            dialog.accept()
+            self.assertEqual(routing.delay, [0, 63] + [0] * (count - 2))
+            routing.reject()
+
+    def test_routing_dialog_and_reopened_capture(self):
+        window = self.make_window()
+        window.duration_box.setCurrentIndex(window.duration_box.findData(0.1))
+        window.mics_edit.setText("0,2,7")
+        window.set_gains([4096, 4096, 8192])
+        window.routing_button.click()
+        dialog = window.routing_editor
+        self.assertEqual(len(dialog.boxes), 32)  # Before 'info'.
+        dialog.dc_box.setCurrentIndex(dialog.dc_box.findData(20))
+        dialog.boxes[0].setCurrentIndex(2)
+        self.assertEqual(dialog.boxes[2].currentIndex(), 0)
+        dialog.accept()
+        self.assertEqual(window.channel_map, [2, 1, 0])
+        window.record()
+        recorder = window.recorder
+        self.assertFalse(window.routing_button.isEnabled())
+        self.assertFalse(window.routing_act.isEnabled())
+        self.wait(window, lambda: window.recorder is None)
+        try:
+            self.assertTrue(recorder.command.endswith(" dc=2 map=2,1,0"))
+            self.assertEqual(window.store.slots, [0, 2, 7])
+            self.assertEqual(window.store.channels, [2, 0, 7])
+            self.assertEqual(window.store.data[123].tolist(), [
+                scaled(sample_value(mic, 123, 4), gain, 4)
+                for mic, gain in [(2, 8192), (0, 4096), (7, 4096)]])
+            window.routing_button.click()
+            dialog = window.routing_editor
+            self.assertEqual(len(dialog.boxes), 16)
+            dialog.reset_map()
+            self.assertEqual(dialog.channel_map(), [])
+            self.assertEqual(dialog.dc_box.currentData(), 20)
+            dialog.reject()
+            self.assertEqual(window.channel_map, [2, 1, 0])
+            window.edit_routing()
+            dialog = window.routing_editor
+            dialog.reset_map()
+            dialog.dc_box.setCurrentIndex(0)
+            dialog.accept()
+            window.open_path(window.path)
+            self.assertEqual(window.store.channels, [2, 0, 7])
+            self.assertEqual(window.store.gain_label(0), "+6.02 dB")
+            self.assertEqual(window.capture_fields["DC blocker"].text(), "20 Hz")
+            self.assertEqual(window.capture_fields["Map"].text(), "Custom")
+            self.assertEqual(window.routing_button.text(), "Off / 1:1")
+        finally:
+            os.remove(window.path)
+
+    def test_delay_save_confirmation_and_readback(self):
+        w = self.make_window()
+        flash = dict(generation=4, delay=[0] * 16)
+        route = gui.RoutingDialog(w, 16, 0, [], {"flash": flash}, False)
+        dialog = gui.DelayDialog(route)
+        dialog.override.setChecked(True)
+        dialog.spins[1].setValue(50)
+        saved = dialog.values()
+        updated = dict(mics=16, flash=dict(generation=5, delay=saved))
+        result = mock.Mock(end={"stop": "saved"})
+        with mock.patch.object(gui.QMessageBox, "question", side_effect=[
+                gui.QMessageBox.StandardButton.No, gui.QMessageBox.StandardButton.Yes]), \
+                mock.patch.object(pc, "run_command", return_value=result) as run, \
+                mock.patch.object(pc, "read_info", return_value=updated):
+            dialog.save.click()
+            run.assert_not_called()
+            dialog.save.click()
+            self.assertEqual(run.call_args.args[1], "delay-save 4 " + ",".join(map(str, saved)))
+        self.assertIsNone(route.delay)
+        self.assertEqual(route.flash, updated["flash"])
+        route.reject()
+
+    def test_flash_restore_and_bypass(self):
+        w = self.make_window()
+        factory = "MIC-001-aaaaaaaa"
+        flash = dict(state="ready", active="MIC-001-cccccccc", factory=factory,
+                     slot=1, generation=2, gain=[4096, 8192, 0], invert=2)
+        w.port_info[None] = dict(mics=16, flash=flash)
+        w.edit_routing()
+        route = w.routing_editor
+        dialog = gui.FlashDialog(route)
+        self.assertTrue(dialog.restore_btn.isEnabled())
+        self.assertEqual(dialog.table.item(1, 2).text(), "6.02")
+        self.assertEqual(dialog.table.item(1, 3).text(), "Yes")
+        self.assertEqual(dialog.table.item(2, 2).text(), "Absent")
+        verified = dict(mics=16, flash=dict(flash, active=factory, generation=3))
+        with mock.patch.object(gui.QMessageBox, "question", side_effect=[
+                gui.QMessageBox.StandardButton.No, gui.QMessageBox.StandardButton.Yes]), \
+                mock.patch.object(pc, "update_flash", return_value=verified) as update:
+            dialog.restore_btn.click()
+            update.assert_not_called()
+            dialog.restore_btn.click()
+            self.assertEqual(update.call_args.args[1:], (flash, factory, True))
+        self.assertFalse(dialog.restore_btn.isEnabled())
+        self.assertEqual(w.port_info[None], verified)
+        dialog.close()
+        route.cal_mode.setCurrentIndex(2)
+        route.accept()
+        self.assertEqual(w.calibration, "off")
+
+    def test_detection_uses_physical_ids_after_swap(self):
+        w = self.make_window()
+        w.duration_box.setCurrentIndex(w.duration_box.findData(0.1))
+        w.port_info[None] = dict(mics=16, disconnected=0xff40)
+        w.edit_routing()
+        dialog = w.routing_editor
+        self.assertFalse(dialog.exclude_box.isChecked())
+        dialog.boxes[6].setCurrentIndex(7)
+        self.assertTrue(dialog.boxes[7].currentText().endswith("!"))
+        self.assertFalse(dialog.boxes[6].currentText().endswith("!"))
+        dialog.exclude_box.setChecked(True)
+        dialog.accept()
+        w.record()
+        recorder = w.recorder
+        self.wait(w, lambda: w.recorder is None)
+        try:
+            self.assertTrue(recorder.command.endswith(" exclude=1"))
+            self.assertEqual(w.store.slots, list(range(7)))
+            self.assertEqual(w.store.channels, [0, 1, 2, 3, 4, 5, 7])
+            w.open_path(w.path)
+            self.assertEqual(w.capture_fields["Disconnected"].text(), "6,8-15")
+            self.assertEqual(pc.disconnected_text({}), "Unknown")
+            self.assertEqual(pc.disconnected_text(dict(mics=16, disconnected=0)), "None")
+        finally:
+            os.remove(w.path)
+
+    def test_map_cannot_silently_drop_an_unavailable_source(self):
+        mapping = list(range(17))
+        mapping[0], mapping[16] = 16, 0
+        recorder = gui.Recorder(None, (False, 4, 4, "0", 480), None,
+                                link_factory=FakeK230, channel_map=mapping)
+        recorder.run()
+        self.assertIn("16 slots", recorder.error)
+        self.assertIsNone(recorder.command)
+
+    def test_live_gain_readback_and_rejection(self):
+        class Live(FakeK230):
+            LINK = dict(FakeK230.LINK, live_gain=2, audio_caps=0xe000)
+            GAP = (-1, -1)
+            CRC = -1
+
+            def produce(self):
+                time.sleep(0.01)  # 480 frames at 48 kHz
+                super().produce()
+
+            def write(self, data):
+                if data.startswith(b"mute "):
+                    _, key, mask = data.decode().split()
+                    reply = dict(id=int(key), next=self.job["next"], ramp=256,
+                                 mute=int(mask, 0), apply_frame=self.job["next"] + 32)
+                    self.out += packet("G", json.dumps(reply).encode())
+                    return
+                if not data.startswith(b"gain "):
+                    return super().write(data)
+                _, key, ramp, values = data.decode().split()
+                reply = dict(id=int(key))
+                if int(ramp) == 64:
+                    reply.update(error="Gain update busy")
+                else:
+                    self.job["gain"] = list(map(int, values.split(",")))
+                    reply.update(next=self.job["next"], ramp=int(ramp), gain=self.job["gain"])
+                self.out += packet("G", json.dumps(reply).encode())
+
+        window = self.make_window(Live)
+        window.record()
+        try:
+            self.wait(window, lambda: window.live_gain_header() and window.store is not None)
+            dialog = self.open_gains(window)
+            self.assertEqual(dialog.ramp.currentData(), 256)
+            dialog.boxes[5].setValue(6.02)
+            dialog.apply_button.click()
+            self.assertFalse(dialog.apply_button.isEnabled())
+            self.wait(window, lambda: window.pending_gain is None)
+            self.assertEqual(dialog.result.text(), "FPGA target verified")
+            self.assertEqual(window.gains[5], 8192)
+            self.assertEqual(window.store.gains[5], 8192)
+            dialog.mute_boxes[5].setChecked(True)
+            dialog.mute_button.click()
+            self.wait(window, lambda: window.pending_gain is None)
+            self.assertIn("at frame", dialog.result.text())
+            self.assertEqual(window.mute, 32)
+            self.assertEqual(window.gains[5], 8192)
+            dialog.ramp.setCurrentIndex(dialog.ramp.findData(64))
+            dialog.boxes[5].setValue(0)
+            dialog.apply_button.click()
+            self.wait(window, lambda: window.pending_gain is None)
+            self.assertIn("busy", dialog.result.text())
+            self.assertEqual(window.gains[5], 8192)
+        finally:
+            window.stop()
+            self.wait(window, lambda: window.recorder is None)
+        saved = pc.Capture.load(window.path)
+        self.assertEqual(saved.gains[5], 4096)
+        self.assertEqual(len(saved.gain_events), 3)
+        self.assertEqual(saved.gain_events[1]["mute"], 32)
+        self.assertEqual(saved.gain_events[1]["apply_frame"], saved.gain_events[1]["next"] + 32)
+        self.assertEqual(gui.store_from_capture(saved)[0].gain_label(5), "Varies")
+        os.remove(window.path)
+
     def test_gain_is_fixed_while_recording(self):
         window = self.make_window()
         # Set before any 'info': mic 31 is past this FPGA's 16 mics, and the
@@ -981,6 +1382,288 @@ class RecordTest(unittest.TestCase):
         capture = pc.run_command(FakeK230(), command)
         self.assertIsNone(capture.header)
         self.assertEqual(capture.end["error"], "gain has 17 values; the FPGA has 16 mics")
+
+
+@unittest.skipIf(gui is None, "needs PyQt6 and numpy (.venv)")
+class MenuTest(unittest.TestCase):
+    """Menu bar layout, Recent Captures, direct Device dialogs, and Help."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QApplication.instance() or QApplication([])
+        cls.list_capturers, pc.list_capturers = pc.list_capturers, lambda: []
+
+    @classmethod
+    def tearDownClass(cls):
+        pc.list_capturers = cls.list_capturers
+
+    def setUp(self):
+        self.window = gui.MainWindow(link_factory=FakeK230)
+        self.window.clear_recent()
+
+    def tearDown(self):
+        self.window.clear_recent()
+        self.window.close()
+
+    def test_menu_bar_structure_and_submenus(self):
+        w = self.window
+        top_titles = [act.text() for act in w.menuBar().actions()]
+        self.assertEqual(top_titles, ["&File", "&Edit", "&Capture", "&Device", "&View", "&Help"])
+
+        file_submenus = [act.menu().title() for act in w.file_menu.actions() if act.menu()]
+        self.assertEqual(file_submenus, ["Open &Recent", "&Export"])
+        self.assertEqual([act for act in w.export_menu.actions()],
+                         [w.export_act, w.export_each_act, w.export_mix_act])
+
+        capture_submenus = [act.menu().title() for act in w.capture_menu.actions() if act.menu()]
+        self.assertEqual(capture_submenus, ["Playback &Mode"])
+
+        device_acts = [act for act in w.device_menu.actions() if not act.isSeparator()]
+        self.assertEqual(device_acts, [w.gain_act, w.routing_act, w.delay_act,
+                                       w.flash_act, w.refresh_act, w.info_act])
+
+        view_submenus = [act.menu().title() for act in w.view_menu.actions() if act.menu()]
+        self.assertEqual(view_submenus, ["&Vertical Scale", "&Panels"])
+        self.assertEqual(w.panels_menu.actions(), [w.measure_act, w.spectrum_act])
+
+        # Tooltips reflect the platform modifier (Ctrl on Windows/Linux, Cmd on macOS).
+        for act in (w.zoom_in_act, w.zoom_out_act, w.fit_view_act, w.zoom_sel_act,
+                    w.measure_act, w.spectrum_act, w.info_act):
+            self.assertIn(gui.MOD_KEY + "+", act.toolTip())
+            if sys.platform != "darwin":
+                self.assertNotIn("Cmd-", act.toolTip())
+
+    def test_recent_captures_persist_dedup_cap_and_clear(self):
+        w = self.window
+        self.assertEqual(len(w.recent_menu.actions()), 1)
+        self.assertFalse(w.recent_menu.actions()[0].isEnabled())
+        self.assertIsNone(w.clear_recent_act)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = [os.path.join(tmp, f"cap_{i}.pdmcap") for i in range(gui.MAX_RECENT + 2)]
+            for path in paths:
+                w.record_recent(path)
+            # Capped at MAX_RECENT, newest first.
+            self.assertEqual(w.recent_files(),
+                             [os.path.abspath(p) for p in reversed(paths[-gui.MAX_RECENT:])])
+            # Re-recording an older entry promotes it without duplicating.
+            reopen = paths[3]
+            w.record_recent(reopen)
+            self.assertEqual(w.recent_files()[0], os.path.abspath(reopen))
+            self.assertEqual(len(w.recent_files()), gui.MAX_RECENT)
+
+            # Persisted across a fresh window instance.
+            w2 = gui.MainWindow(link_factory=FakeK230)
+            try:
+                self.assertEqual(w2.recent_files(), w.recent_files())
+            finally:
+                w2.close()
+
+            # Missing recent file warns and drops itself from the menu.
+            with mock.patch.object(gui.QMessageBox, "warning") as warn:
+                w.recent_menu.actions()[0].trigger()
+                warn.assert_called_once()
+            self.assertNotIn(os.path.abspath(reopen), w.recent_files())
+
+            # Real capture file opens cleanly when triggered from Recent Captures.
+            real_path = os.path.join(tmp, "real_test.pdmcap")
+            with open(real_path, "wb") as out:
+                cap = pc.run_command(FakeK230(), pc.capture_command(False, 4, 0x04, range(4), 480),
+                                     save=out)
+            self.assertIsNotNone(cap.header)
+            w.open_path(real_path)
+            self.assertEqual(w.recent_files()[0], os.path.abspath(real_path))
+            w.store = None
+            w.recent_menu.actions()[0].trigger()
+            self.assertIsNotNone(w.store)
+            self.assertEqual(os.path.abspath(w.path), os.path.abspath(real_path))
+
+            # Clear Recent resets menu to the disabled placeholder.
+            w.clear_recent_act.trigger()
+            self.assertEqual(w.recent_files(), [])
+            self.assertEqual(len(w.recent_menu.actions()), 1)
+            self.assertFalse(w.recent_menu.actions()[0].isEnabled())
+
+    def test_direct_delay_and_flash_menu_dialogs(self):
+        w = self.window
+        # Without delay capability in cached info, delay_act is disabled.
+        w.port_info[None] = dict(mics=16, flash={})
+        w.update_input_controls()
+        self.assertFalse(w.delay_act.isEnabled())
+        self.assertTrue(w.flash_act.isEnabled())
+
+        # With delay capability, delay_act opens DelayDialog directly and updates window.delay.
+        flash = dict(state="ready", active="MIC-001-cccccccc", factory="MIC-001-aaaaaaaa",
+                     slot=1, generation=4, gain=[4096] * 16, invert=0, delay=[0] * 16)
+        w.port_info[None] = dict(mics=16, flash=flash)
+        w.update_input_controls()
+        self.assertTrue(w.delay_act.isEnabled())
+
+        w.delay_act.trigger()
+        delay_dlg = w.delay_editor
+        self.assertIsNotNone(delay_dlg)
+        delay_dlg.override.setChecked(True)
+        delay_dlg.spins[2].setValue(19)
+        delay_dlg.accept()
+        self.assertEqual(w.delay, [0, 0, 19] + [0] * 13)
+        self.assertIn("Manual mic delays", w.delay_act.toolTip())
+
+        # Direct User Flash dialog restores factory calibration and clears SD override.
+        w.calibration = "MIC-001-bbbbbbbb"
+        w.flash_act.trigger()
+        flash_dlg = w.flash_editor
+        self.assertIsNotNone(flash_dlg)
+        self.assertEqual(flash_dlg.key.text(), "MIC-001-bbbbbbbb")
+        verified = dict(mics=16, flash=dict(flash, active="MIC-001-aaaaaaaa", generation=5))
+        with mock.patch.object(gui.QMessageBox, "question",
+                               return_value=gui.QMessageBox.StandardButton.Yes), \
+                mock.patch.object(pc, "update_flash", return_value=verified) as update:
+            flash_dlg.restore_btn.click()
+            update.assert_called_once()
+        self.assertIsNone(w.calibration)
+        self.assertEqual(w.port_info[None], verified)
+        flash_dlg.accept()
+
+        # Recording disables Device config & File open/recent actions.
+        w.recorder = mock.Mock(_stop=False, capture=None, info=None)
+        w.set_recording(True)
+        try:
+            self.assertFalse(w.open_act.isEnabled())
+            self.assertFalse(w.recent_menu.isEnabled())
+            self.assertFalse(w.refresh_act.isEnabled())
+            self.assertFalse(w.delay_act.isEnabled())
+            self.assertFalse(w.flash_act.isEnabled())
+        finally:
+            w.recorder = None
+            w.set_recording(False)
+
+    def test_shortcuts_and_about_dialogs(self):
+        w = self.window
+        w.shortcuts_act.trigger()
+        dlg = w.shortcuts_dialog
+        self.assertIsNotNone(dlg)
+        keys = [dlg.table.item(r, 1).text() for r in range(dlg.table.rowCount())]
+        self.assertIn(gui.MOD_KEY + "+O", keys)
+        self.assertIn(gui.MOD_KEY + "+Shift+M", keys)
+        self.assertIn(gui.MOD_KEY + "+Shift+S", keys)
+        dlg.accept()
+
+        w.port_info[None] = dict(capturer="K230", mics=16, protocol=5)
+        with mock.patch.object(gui.QMessageBox, "about") as about:
+            w.about_act.trigger()
+            about.assert_called_once()
+            self.assertIn("16 mics", about.call_args.args[2])
+
+    def test_dsp_route_and_gain_pill_buttons_and_quick_menus(self):
+        w = self.window
+        # Both buttons are styled pill split-buttons with dropdown menus.
+        self.assertEqual(w.routing_button.objectName(), "pill_button")
+        self.assertEqual(w.gain_button.objectName(), "pill_button")
+        self.assertIs(w.routing_button.menu(), w.routing_quick_menu)
+        self.assertIs(w.gain_button.menu(), w.gain_quick_menu)
+        self.assertEqual(w.routing_button.property("state"), "default")
+        self.assertEqual(w.gain_button.property("state"), "default")
+        self.assertEqual(w.routing_button.text(), "Off / 1:1")
+        self.assertEqual(w.gain_button.text(), "0 dB")
+
+        # DSP / Route quick menu sets DC blocker, FIR, AGC, and shows active state + count badge.
+        w.populate_routing_quick_menu()
+        submenus = {act.menu().title(): act.menu() for act in w.routing_quick_menu.actions() if act.menu()}
+        self.assertEqual(set(submenus), {"DC Blocker", "FIR Filter", "AGC Target", "Calibration"})
+        next(a for a in submenus["DC Blocker"].actions() if a.data() == 20).trigger()
+        self.assertEqual(w.dc_block, 20)
+        self.assertEqual(w.routing_button.text(), "20 Hz / 1:1")
+        self.assertEqual(w.routing_button.property("state"), "active")
+
+        next(a for a in submenus["FIR Filter"].actions() if a.data() == 2).trigger()
+        next(a for a in submenus["AGC Target"].actions() if a.data() == 12).trigger()
+        self.assertEqual(w.routing_button.text(), "20 Hz / 1:1 · +2")
+        self.assertIn("FIR Voice 2.8 kHz", w.routing_button.toolTip())
+        self.assertIn("AGC -12 dBFS", w.routing_button.toolTip())
+
+        # Reset DSP & Route Defaults clears overrides back to neutral state.
+        w.populate_routing_quick_menu()
+        reset_dsp = next(a for a in w.routing_quick_menu.actions() if "Reset DSP" in a.text())
+        self.assertTrue(reset_dsp.isEnabled())
+        reset_dsp.trigger()
+        self.assertEqual(w.routing_button.text(), "Off / 1:1")
+        self.assertEqual(w.routing_button.property("state"), "default")
+
+        # Gain quick menu applies presets, mute badge shows warning state, and Reset restores 0 dB.
+        w.populate_gain_quick_menu()
+        plus12 = next(a for a in w.gain_quick_menu.actions() if a.text() == "+12 dB")
+        plus12.trigger()
+        self.assertEqual(w.gain_button.property("state"), "active")
+        self.assertEqual(w.gain_button.text(), pc.fmt_gain(pc.gain_from_db(12.0)))
+
+        w.mute = 0b101
+        w.update_input_controls()
+        self.assertEqual(w.gain_button.property("state"), "warning")
+        self.assertTrue(w.gain_button.text().endswith("· 2M"))
+        self.assertIn("soft-muted mics: 0, 2", w.gain_button.toolTip())
+
+        w.populate_gain_quick_menu()
+        reset_gain = next(a for a in w.gain_quick_menu.actions() if a.text() == "Reset to 0 dB")
+        reset_gain.trigger()
+        self.assertEqual(w.gain_button.text(), "0 dB")
+        self.assertEqual(w.gain_button.property("state"), "default")
+        self.assertEqual(w.mute, 0)
+
+        # Live gain during recording highlights Gain button in "live" state and switches quick menu.
+        live_hdr = {"live_gain": 2, "mode": "stream", "rate": 4, "mics": 16}
+        w.recorder = mock.Mock(_stop=False, info=live_hdr,
+                               capture=mock.Mock(end=None, header=live_hdr, runs=[]))
+        w.update_input_controls()
+        try:
+            self.assertEqual(w.gain_button.property("state"), "live")
+            self.assertTrue(w.gain_button.isEnabled())
+            w.populate_gain_quick_menu()
+            labels = [a.text() for a in w.gain_quick_menu.actions() if not a.isSeparator()]
+            self.assertIn("Live Gain Active", labels)
+        finally:
+            w.recorder = None
+            w.update_input_controls()
+
+    def test_slots_edit_shortcut_override_and_validation(self):
+        from PyQt6.QtCore import QEvent, Qt
+        from PyQt6.QtGui import QKeyEvent
+        w = self.window
+        w.port_info[None] = dict(mics=16)
+        w.update_bandwidth()
+
+        # ShortcutOverride accepts text-editing keys so R/Space/Left/Right/Home/End/Ctrl+A
+        # are not stolen by window-level playback/pan/record shortcuts.
+        for key, mods, text in (
+                (Qt.Key.Key_Left, Qt.KeyboardModifier.NoModifier, ""),
+                (Qt.Key.Key_Right, Qt.KeyboardModifier.NoModifier, ""),
+                (Qt.Key.Key_Home, Qt.KeyboardModifier.NoModifier, ""),
+                (Qt.Key.Key_End, Qt.KeyboardModifier.NoModifier, ""),
+                (Qt.Key.Key_Space, Qt.KeyboardModifier.NoModifier, " "),
+                (Qt.Key.Key_R, Qt.KeyboardModifier.NoModifier, "r"),
+                (Qt.Key.Key_Escape, Qt.KeyboardModifier.NoModifier, ""),
+                (Qt.Key.Key_A, Qt.KeyboardModifier.ControlModifier, ""),
+        ):
+            ev = QKeyEvent(QEvent.Type.ShortcutOverride, key, mods, text)
+            w.mics_edit.event(ev)
+            self.assertTrue(ev.isAccepted(), f"Expected ShortcutOverride accepted for key={key}")
+
+        # Valid, out-of-FPGA-range (warning), and malformed (error) states + Escape revert.
+        w.mics_edit.setText(" ALL ")
+        self.assertEqual(w.mics_edit.property("state"), "default")
+        self.assertEqual(len(w.settings()[3]), 16)
+
+        w.mics_edit.setText("0-16")
+        self.assertEqual(w.mics_edit.property("state"), "warning")
+        self.assertIn("exceed this FPGA's 16 mics", w.mics_edit.toolTip())
+
+        w.mics_edit.setText("7-0")
+        self.assertEqual(w.mics_edit.property("state"), "error")
+        self.assertIn("reversed", w.mics_edit.toolTip())
+
+        # Pressing Escape while invalid restores last valid entry.
+        esc = QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_Escape, Qt.KeyboardModifier.NoModifier)
+        w.mics_edit.keyPressEvent(esc)
+        self.assertEqual(w.mics_edit.text(), "0-16")
 
 if __name__ == "__main__":
     unittest.main()

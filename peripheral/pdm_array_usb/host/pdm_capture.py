@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Record PDM array audio through a CanMV K230 capturer.
 
-The K230 runs pdm_array_usb.elf, the capture server beside this file, which
-serves the FPGA's frames on its USB serial port in the packet protocol this
-module implements (README.md beside it describes the protocol). It saves every byte of a reply as a .pdmcap file and exports
+The K230 runs pdm_array_usb.elf, the capture server in the folder above,
+which serves the FPGA's frames on its USB serial port in the packet protocol
+this module implements (../README.md describes the server and the protocol). It saves every byte of a reply as a .pdmcap file and exports
 WAV. It is also the command-line front end; pdm_capture_gui.py is the
 Audacity-style window built on it.
 
@@ -19,8 +19,8 @@ afterwards. Frames lost anywhere, or
 failing the CRC, are counted and left as silence in exported WAV files.
 The K230's 'S' status packets report what the link carries while
 recording. When the host's USB driver loses part of a snapshot upload, the
-tool asks the K230 for those frames again ('resend', protocol 3); from
-protocol 4 it does the same for a stream, while it runs. The FPGA applies
+tool asks the K230 for those frames again ('resend'), including during
+streaming. The FPGA applies
 a gain per mic, fixed for each capture (capture_command's `gains`; the GUI
 sets them); the summary lists the mics not at 0 dB.
 
@@ -32,23 +32,27 @@ import json
 import math
 import os
 import queue
+import re
 import struct
 import sys
 import threading
 import time
 import wave
+import zlib
 from array import array
 
 MAGIC = b"PD"
 PACKET_HEADER = 7
 MAX_PACKET = 1 << 24
+PROTOCOL = 5
+DATA_HEADER = 19  # PDD, length, first, count, header CRC32
 RATES_HZ = (8000, 16000, 24000, 32000, 48000)
-# Sample formats of 'D' packets, by the capture command's format code: the
-# FPGA's 16-bit and 24-bit samples, and the 24-bit sample << 8 in 32 bits.
+# USB protocol 5 keeps 0x05 for S32_LE; V3 uses 0x08 on the FPGA link.
 FORMATS = {"16": 0x02, "24": 0x04, "32": 0x05}
 FORMAT_NAMES = {0x02: "16-bit", 0x04: "24-bit", 0x05: "32-bit"}
 FORMAT_BITS = {0x02: 16, 0x04: 24, 0x05: 32}
 SAMPLE_BYTES = {0x02: 2, 0x04: 3, 0x05: 4}
+DC_FULL_SCALE = {0x02: 31_250, 0x04: 8_000_000, 0x05: 2_048_000_000}
 K230_USB = (0x1209, 0xABD1)     # CanMV K230 USB device (RT-Smart CDC).
 WINDOWS_RX_BUFFER = 16 << 20    # usbser.sys receive buffer; see open_port().
 # Stops a capture. Any byte but 'r' does; a newline that arrives after the
@@ -87,10 +91,9 @@ class PacketReader:
     Anything but a packet is an error until an 'H' starts a capture. From
     then on the reader is tolerant, because Windows' usbser.sys can lose
     bytes anywhere (see open_port) and the capturer can send frames again
-    (see recover and Resender): a 'D' packet counts only once the bytes
-    after it start another packet. One that does not goes to `damaged` as
-    (first index, frame count), and reading resumes at the next packet. Set
-    `row` (sample bytes per frame) to read a 'resend' reply that way.
+    (see recover and Resender). A valid header CRC32 identifies a damaged
+    PCM packet's range even when its payload is incomplete. For damaged
+    headers only trust gaps between verified packets and the final totals.
     `offset` is where the buffer starts in the whole stream, so errors name
     the byte of the reply or file. Feed with final=True at the end of a
     file, and with stalled=True when the link has gone quiet for now: a 'D'
@@ -132,10 +135,17 @@ class PacketReader:
             packets.append((kind, payload))
             pos = end
             if kind == "H":
-                self.row = capture_row(payload)
+                self.configure(json.loads(payload))
                 if self.row:
                     break
         return pos
+
+    def configure(self, header):
+        if header.get("protocol") != PROTOCOL:
+            raise ProtocolError("expected PDM protocol %d, got %s" %
+                                (PROTOCOL, header.get("protocol", "no version")))
+        if header.get("mode") in ("stream", "ram") and "mask" in header:
+            self.row = bin(header["mask"]).count("1") * header["sample_bytes"]
 
     def plausible(self, pos):
         """Whether a packet starts at pos: True, False, or None until more
@@ -145,13 +155,14 @@ class PacketReader:
         if have < 3:
             return None if buffer[pos:] == MAGIC[:have] else False
         kind = chr(buffer[pos + 2])
-        if buffer[pos:pos + 2] != MAGIC or kind not in "HDSER":
+        if buffer[pos:pos + 2] != MAGIC or kind not in "HDSERG":
             return False
         if kind == "D":
-            if have < PACKET_HEADER + 8:
+            if have < DATA_HEADER:
                 return None
-            length, _, count = struct.unpack_from("<III", buffer, pos + 3)
-            return count > 0 and length == 8 + count * self.row
+            length, first, count, crc = struct.unpack_from("<IIII", buffer, pos + 3)
+            return (count > 0 and first + count <= 0xffffffff and length <= MAX_PACKET and
+                    length == 16 + count * self.row and crc == zlib.crc32(buffer[pos:pos + 15]))
         if have < PACKET_HEADER + 1:
             return None
         return struct.unpack_from("<I", buffer, pos + 3)[0] <= 65536 and buffer[pos + PACKET_HEADER] == ord("{")
@@ -182,17 +193,19 @@ class PacketReader:
                     pos += PACKET_HEADER
                     continue
                 break
-            payload = bytes(buffer[pos + PACKET_HEADER:end])
             if kind == "D":
-                after = self.plausible(end)
-                if after is None and not final:
-                    break  # Wait for the next packet (a file's end has none).
-                if after is False:
-                    # Bytes went missing inside it, or from the next header.
-                    self.damaged.append(struct.unpack_from("<II", payload))
-                    pos += PACKET_HEADER
+                expected = struct.unpack_from("<I", buffer, end - 4)[0]
+                header_crc = struct.unpack_from("<I", buffer, pos + 15)[0]
+                pcm = memoryview(buffer)[pos + DATA_HEADER:end - 4]
+                if zlib.crc32(pcm, header_crc) != expected:
+                    pcm.release()
+                    self.damaged.append(struct.unpack_from("<II", buffer, pos + PACKET_HEADER))
+                    pos += DATA_HEADER
                     continue
+                payload = bytes(buffer[pos + PACKET_HEADER:pos + 15]) + pcm
+                pcm.release()
             else:
+                payload = bytes(buffer[pos + PACKET_HEADER:end])
                 try:
                     json.loads(payload)
                 except ValueError:
@@ -201,18 +214,6 @@ class PacketReader:
             packets.append((kind, payload))
             pos = end
         return pos
-
-
-def capture_row(header_payload):
-    """Sample bytes per frame if this 'H' starts a capture (stream or RAM
-    snapshot), else None."""
-    try:
-        header = json.loads(header_payload)
-    except ValueError:
-        return None  # Capture.add reports it.
-    if header.get("mode") not in ("stream", "ram") or "mask" not in header:
-        return None
-    return bin(header["mask"]).count("1") * header["sample_bytes"]
 
 
 class Capture:
@@ -225,6 +226,7 @@ class Capture:
         self.end = None      # 'E' JSON.
         self.runs = []       # (first index, frame count, sample bytes).
         self.status = None   # The latest 'S' JSON: progress and link throughput.
+        self.gain_events = []  # 'G': verified physical targets or rejection.
         self.damaged = []    # (first, count) of 'D' packets that lost bytes on USB.
         self.resent = []     # 'R' JSON of each resend answered during the capture,
         #                      'E' JSON of each 'resend' reply after it.
@@ -241,6 +243,28 @@ class Capture:
                 self.resent.append(json.loads(payload))
         elif kind == "R":
             self.resent.append(json.loads(payload))
+        elif kind == "G":
+            event = json.loads(payload)
+            if not self.header or not isinstance(event, dict) or type(event.get("id")) is not int:
+                raise ProtocolError("invalid gain reply")
+            if "error" in event:
+                if not isinstance(event["error"], str) or "gain" in event or "mute" in event:
+                    raise ProtocolError("invalid gain rejection")
+            else:
+                gains = event.get("gain")
+                if (event.get("ramp") not in (0, 64, 256, 1024) or
+                        type(event.get("next")) is not int or event["next"] < 0 or
+                        ("apply_frame" in event and (type(event["apply_frame"]) is not int or
+                                                     not 0 <= event["apply_frame"] <= 0xffffffff))):
+                    raise ProtocolError("invalid live transition")
+                if "mute" in event:
+                    if ("gain" in event or event["ramp"] != 256 or type(event["mute"]) is not int or
+                            not 0 <= event["mute"] < 1 << self.header["mics"]):
+                        raise ProtocolError("invalid mute readback")
+                elif (not isinstance(gains, list) or len(gains) != self.header["mics"] or
+                      any(type(g) is not int or not 0 <= g <= GAIN_MAX for g in gains)):
+                    raise ProtocolError("invalid gain readback")
+            self.gain_events.append(event)
         elif kind == "D":
             if self.header is None:
                 raise ProtocolError("data before the header")
@@ -255,11 +279,12 @@ class Capture:
             raise ProtocolError("unknown packet type %r" % kind)
 
     @classmethod
-    def load(cls, path):
+    def load(cls, path, *, reader=None):
         """Read a .pdmcap file. One that ends early (the recording program
         or the link died) keeps what it holds, with `truncated` set."""
         capture = cls()
-        reader = PacketReader()
+        if reader is None:
+            reader = PacketReader()
         reader.damaged = capture.damaged
         with open(path, "rb") as f:
             while True:
@@ -279,8 +304,14 @@ class Capture:
 
     @property
     def channels(self):
+        """Enabled output slots in wire order."""
         mask = self.header["mask"]
         return [mic for mic in range(32) if mask >> mic & 1]
+
+    @property
+    def physical_mics(self):
+        mapping = self.header.get("map") or []
+        return [mapping[s] if s < len(mapping) else s for s in self.channels]
 
     @property
     def sample_bytes(self):
@@ -369,7 +400,16 @@ class Capture:
     def channel_words(self, position):
         """One selected mic as array('h') or array('i'), and the right shift that
         recovers each value: 24-bit samples come back MSB aligned in 32 bits."""
-        samples = b"".join(run[2] for run in self.runs)
+        # Preserve the delivered-only API without filling gaps or counting
+        # overlapping resends twice. Keep runs in arrival order for the GUI.
+        chunks = []
+        stop = 0
+        row = self.row_bytes
+        for first, count, data in sorted(self.runs, key=lambda run: run[0]):
+            if first + count > stop:
+                chunks.append(data[max(0, stop - first) * row:])
+                stop = first + count
+        samples = b"".join(chunks)
         words = decode_channel(samples, len(self.channels), self.sample_bytes, position)
         return words, 8 if self.sample_bytes == 3 else 0
 
@@ -476,15 +516,32 @@ def write_wavs(capture, outputs, start=None, stop=None, progress=None):
 
 
 def parse_mics(text, mic_count=32):
-    if text == "all":
+    cleaned = text.strip()
+    if cleaned.lower() == "all":
         return list(range(mic_count))
+    if not cleaned:
+        raise ValueError("mics list is empty (use e.g. 0-7, 0,2,5 or all)")
     mics = set()
-    for part in text.split(","):
+    for raw in cleaned.split(","):
+        part = raw.strip()
+        if not part:
+            raise ValueError("empty entry in mic list %r" % text)
         if "-" in part:
-            low, high = part.split("-")
-            mics.update(range(int(low), int(high) + 1))
+            bounds = part.split("-")
+            if len(bounds) != 2 or not bounds[0].strip() or not bounds[1].strip():
+                raise ValueError("invalid mic range %r (expected e.g. 0-7)" % part)
+            try:
+                low, high = int(bounds[0]), int(bounds[1])
+            except ValueError:
+                raise ValueError("invalid mic range %r (expected integers)" % part) from None
+            if low > high:
+                raise ValueError("reversed mic range %r (start must be <= end)" % part)
+            mics.update(range(low, high + 1))
         else:
-            mics.add(int(part))
+            try:
+                mics.add(int(part))
+            except ValueError:
+                raise ValueError("invalid mic number %r" % part) from None
     if not mics or min(mics) < 0 or max(mics) >= mic_count:
         raise ValueError("mics must be within 0-%d" % (mic_count - 1))
     return sorted(mics)
@@ -501,6 +558,19 @@ def mic_ranges(mics):
             parts.append(str(start) if start == previous else "%d-%d" % (start, previous))
         start = previous = mic
     return ",".join(parts)
+
+
+def disconnected_text(header):
+    """Physical microphone IDs, independent of the capture's output mask."""
+    if "disconnected" not in header:
+        return "Unknown"
+    return mic_ranges(i for i in range(header["mics"]) if header["disconnected"] >> i & 1) or "None"
+
+
+def dc_full_scale(header):
+    """V2 recordings predate map_version and use half the V3 DC scale."""
+    scale = DC_FULL_SCALE[header["format"]]
+    return scale if header.get("map_version", 2) >= 3 else scale // 2
 
 
 def parse_format(text):
@@ -576,6 +646,24 @@ def gain_values(gains):
     return gains[:max(last + 1, 2)]
 
 
+def live_mute_command(header, request_id, mask):
+    if (not header.get("audio_caps", 0) & 0x2000 or not 1 <= request_id <= 0xffffffff or
+            not 0 <= mask < 1 << header["mics"]):
+        raise ValueError("Invalid or unsupported physical mute mask")
+    return ("mute %d 0x%x\n" % (request_id, mask)).encode("ascii")
+
+
+def live_gain_command(header, request_id, gains, ramp):
+    capability = header.get("live_gain")
+    if capability not in (1, 2) or (ramp and capability != 2):
+        raise ValueError("Live gain mode unavailable")
+    if (not 1 <= request_id <= 0xffffffff or ramp not in (0, 64, 256, 1024) or
+            len(gains) != header["mics"] or
+            any(type(g) is not int or not 0 <= g <= GAIN_MAX for g in gains)):
+        raise ValueError("Invalid live gain settings")
+    return ("gain %d %d %s\n" % (request_id, ramp, ",".join(map(str, gains)))).encode("ascii")
+
+
 def header_gains(header):
     """Q4.12 gain of each FPGA mic in an 'H' header, mic 0 first: 4096 (0 dB)
     for any mic its `gain` list does not reach, and for every mic without
@@ -598,7 +686,40 @@ def gain_text(gains, mics):
                      for gain, group in sorted(groups.items(), key=lambda item: item[1][0]))
 
 
-def capture_command(ram, rate, pcm_format, mics, frames, gains=None):
+DC_HZ = (0, 10, 20, 80)
+FIR_PROFILES = ("flat", "plain", "narrow", "wide")
+AGC_TARGETS = (0, 6, 12, 18)
+
+
+def parse_map(text, mic_count):
+    if text is None:
+        return []
+    sources = [int(n) for n in text.split(",")]
+    if len(sources) > mic_count or sorted(sources) != list(range(len(sources))):
+        raise ValueError("--map must permute 0..N-1, with N no larger than the mic count")
+    return sources
+
+
+def validate_calibration_id(value):
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,32}-[0-9a-f]{8}", value):
+        raise ValueError("expected calibration ID <serial>-<8 lowercase CRC32 digits>")
+    return value
+
+
+def parse_delay(value, count):
+    if value is None:
+        return None
+    if not re.fullmatch(r"[0-9]{1,2}(,[0-9]{1,2})*", value):
+        raise ValueError("expected comma-separated physical delays in PDM ticks")
+    taps = [int(x) for x in value.split(",")]
+    if len(taps) > count or max(taps) > 63:
+        raise ValueError("expected up to %d delays of 0..63 PDM ticks" % count)
+    return taps
+
+
+def capture_command(ram, rate, pcm_format, mics, frames, gains=None, dc_block=0, channel_map=None,
+                    exclude_disconnected=False, polarity=0, calibration=None, delay=None,
+                    fir=0, spike=None, agc=0, mute=0, limit=0, phase=0):
     """The capturer command line for a capture. SCK is the K230 kernel's
     (BSP_PDM_ARRAY_MAX_HZ); the server refuses sck=. `gains` are Q4.12 gain
     values of mics 0, 1, 2, ..., one per FPGA mic (see gain_values); without
@@ -609,6 +730,42 @@ def capture_command(ram, rate, pcm_format, mics, frames, gains=None):
     values = gain_values(gains)
     if values:
         command += " gain=" + ",".join(str(gain) for gain in values)
+    if dc_block:
+        command += " dc=%d" % DC_HZ.index(dc_block)
+    if channel_map:
+        command += " map=" + ",".join(map(str, channel_map))
+    if exclude_disconnected:
+        command += " exclude=1"
+    if polarity:
+        if not 0 < polarity <= 0xffffffff:
+            raise ValueError("invalid polarity mask")
+        command += " invert=0x%x" % polarity
+    if calibration == "off":
+        command += " cal=off"
+    elif calibration:
+        command += " cal=" + validate_calibration_id(calibration)
+    if delay is not None:
+        values = ",".join(map(str, delay))
+        parse_delay(values, 32)
+        command += " delay=" + values
+    if fir not in range(4) or agc not in AGC_TARGETS or (spike is not None and spike not in range(32769)):
+        raise ValueError("invalid FIR, AGC or spike threshold")
+    if fir:
+        command += " fir=%d" % fir
+    if not 0 <= mute <= 0xffffffff or not 0 <= limit <= 32767:
+        raise ValueError("invalid physical mute mask or limiter level")
+    if phase and not (5 <= phase >> 4 <= 9 and 5 <= phase & 15 <= 9):
+        raise ValueError("RX phase must be two nibbles in 5..9, e.g. 0x88")
+    if mute:
+        command += " mute=0x%x" % mute
+    if limit:
+        command += " limit=%d" % limit
+    if phase:
+        command += " phase=0x%x" % phase
+    if spike is not None:
+        command += " spike=%d" % spike
+    if agc:
+        command += " agc=%d" % agc
     return command
 
 
@@ -645,7 +802,7 @@ def capturer_limits(header=None, name=None):
 
 
 def link_lines(end):
-    """What the USB link carried, as the capturer measured it (protocol 2)."""
+    """What the USB link carried, as the capturer measured it."""
     if "tx_bytes" not in end:
         return []
     if end.get("upload_us"):
@@ -667,16 +824,53 @@ def link_lines(end):
 
 def summary_lines(capture):
     header, end = capture.header, capture.end or {}
+    mics = sorted(capture.physical_mics)
     rate = capture.rate_hz
     first, stop = capture.frame_range()
     mode = {"stream": "stream", "ram": "RAM snapshot"}.get(header.get("mode"), header.get("mode"))
     lines = ["%s: mics %s of %d, %g kHz, %s" % (
-        mode, mic_ranges(capture.channels), header["mics"], rate / 1000,
+        mode, mic_ranges(mics), header["mics"], rate / 1000,
         FORMAT_NAMES.get(header["format"], hex(header["format"])))]
     gains = capture.gains
-    text = gain_text(gains, capture.channels)
-    if text:
-        unity = [mic for mic in capture.channels if mic >= len(gains) or gains[mic] == GAIN_UNITY]
+    text = gain_text(gains, mics)
+    if header.get("map"):
+        lines.append("slot -> mic: " + ", ".join("%d -> %d" % pair
+                     for pair in zip(capture.channels, capture.physical_mics)))
+    if header.get("cal"):
+        lines.append("Calibration: " + header["cal"])
+    if header.get("invert"):
+        lines.append("Polarity inversion (physical): 0x%x" % header["invert"])
+    if header.get("dc"):
+        lines.append("DC blocker: ~%d Hz" % DC_HZ[header["dc"]])
+    if header.get("fir"):
+        lines.append("FIR: " + FIR_PROFILES[header["fir"]])
+    if header.get("agc"):
+        lines.append("Linked AGC target: -%d dBFS peak" % header["agc"])
+    if "spikes" in end:
+        counts = end["spikes"]
+        lines.append("FPGA spikes (threshold %d): " % header.get("spike", 1024) + ", ".join(
+            "mic %d=%d" % (mic, counts[slot])
+            for slot, mic in zip(capture.channels, capture.physical_mics) if slot < len(counts)))
+    if "delay" in header:
+        lines.append("Physical delay (2.4 MHz ticks): " + ",".join(map(str, header["delay"])))
+    if "disconnected" in header:
+        lines.append("Disconnected (physical): " + disconnected_text(header))
+    if "epoch_ticks" in end:
+        lines.append("FPGA frame 0: %d ticks at 48 MHz" % end["epoch_ticks"])
+    if header.get("audio_caps", 0) & 0xe000:
+        lines.append("RX phase 0x%02x, limiter %s, initial physical mute 0x%x" %
+                     (header.get("phase", 0x88), header.get("limit") or "off", header.get("mute", 0)))
+    for event in capture.gain_events:
+        if "error" not in event:
+            target = "mute 0x%x" % event["mute"] if "mute" in event else "gain"
+            lines.append("Live %s: first frame %s, ramp %d" %
+                         (target, event.get("apply_frame", "unknown"), event["ramp"]))
+    changes = [event for event in capture.gain_events if "gain" in event]
+    if changes:
+        lines.append("Live gain: %d updates; last target: %s" %
+                     (len(changes), gain_text(changes[-1]["gain"], mics) or "0 dB"))
+    elif text:
+        unity = [mic for mic in mics if mic >= len(gains) or gains[mic] == GAIN_UNITY]
         lines.append("gain: %s%s" % (text, "; the other mics 0 dB" if unity else ""))
     lines.append("frames %d to %d (%s s), %d delivered; stopped: %s%s" % (
         first, stop - 1, fmt_seconds((stop - first) / rate), end.get("frames", capture.held()),
@@ -690,6 +884,13 @@ def summary_lines(capture):
     for key, label in (("crc_errors", "CRC errors"), ("order_errors", "order errors")):
         problems.append("%s %d" % (label, end.get(key, 0)))
     lines.append(", ".join(problems))
+    if "clip_mask" in end:
+        clipped = sorted(m for s, m in zip(capture.channels, capture.physical_mics)
+                         if end["clip_mask"] >> s & 1)
+        lines.append("FPGA clipped mics: " + (mic_ranges(clipped) if clipped else "none"))
+    for key, label in (("hw_drops", "FPGA drops"), ("fifo_peak", "FPGA FIFO peak")):
+        if key in end:
+            lines.append("%s: %d" % (label, end[key]))
     if "max_level" in end:
         lines.append("FIFO peak %d of %d frames; overrun flag %s" % (
             end["max_level"], header["depth"], "SET" if end.get("overrun") else "clear"))
@@ -713,9 +914,9 @@ def usb_loss_lines(capture):
 
 
 def channel_lines(capture):
-    full_scale = 4_000_000 * 2 ** (FORMAT_BITS.get(capture.header["format"], 24) - 24)
+    full_scale = dc_full_scale(capture.header)
     lines = ["mic       min         max   peak dBFS  note"]
-    for position, mic in enumerate(capture.channels):
+    for position, mic in enumerate(capture.physical_mics):
         extremes = capture.channel_extremes(position)
         if extremes is None:
             continue
@@ -792,7 +993,7 @@ def not_firmware(data):
         "it is not running the capture server"
     return ("the capturer answered with text, not capture packets: %s. Run "
             "pdm_array_usb.elf on the K230's RT-Smart image (see the "
-            "README.md beside this tool). Its reply began: %r" % (what, text))
+            "server's README.md, the folder above this tool). Its reply began: %r" % (what, text))
 
 
 class LinkReader:
@@ -834,26 +1035,26 @@ class LinkReader:
 
 
 def run_command(link, command, save=None, on_packet=None, should_stop=None, idle_timeout=5.0,
-                capture=None):
+                capture=None, gain_request=None):
     """Send a command line and return the Capture once 'E' arrives.
 
     Every byte of the reply goes to `save`. `on_packet(capture, kind)` runs
     after each packet. When `should_stop()` turns true, or on Ctrl-C, the
     capturer is asked to stop and the rest of the reply is still collected.
     A 'resend' reply has no 'H': pass the Capture to add it to. A
-    protocol-4 stream asks for lost frames while it runs (see Resender).
+    stream asks for lost frames while it runs (see Resender).
     """
     link.write(command.encode("ascii") + b"\n")
     incoming = LinkReader(link)
     try:
         return collect_reply(link, incoming, capture or Capture(), save, on_packet, should_stop,
-                             idle_timeout)
+                             idle_timeout, gain_request)
     finally:
         incoming.close()
 
 
 class Resender:
-    """Asks a protocol-4 capturer, while it streams, for frames USB lost.
+    """Asks the capturer, while it streams, for frames USB lost.
 
     Each live 'D' packet that arrived damaged, and each jump in the live
     frame index, becomes a 'resend first=N frames=M' line at once; the
@@ -909,11 +1110,11 @@ class Resender:
             self.waiting.pop(0)  # An error answers the oldest.
 
 
-def collect_reply(link, incoming, capture, save, on_packet, should_stop, idle_timeout):
+def collect_reply(link, incoming, capture, save, on_packet, should_stop, idle_timeout, gain_request=None):
     reader = PacketReader()
     reader.damaged = capture.damaged
     if capture.header is not None:
-        reader.row = capture.row_bytes
+        reader.configure(capture.header)
     resender = None
     last_data = time.monotonic()
     stopping = False
@@ -925,6 +1126,13 @@ def collect_reply(link, incoming, capture, save, on_packet, should_stop, idle_ti
                 link.write(STOP)
                 if resender is not None:
                     resender.asking = False
+            if (gain_request and not stopping and not ended and capture.header and
+                    capture.header.get("live_gain") and
+                    not (capture.header.get("mode") == "ram" and capture.runs)):
+                request = gain_request()
+                if request is not None:
+                    command_fn = live_mute_command if len(request) == 2 else live_gain_command
+                    link.write(command_fn(capture.header, *request))
             chunk = incoming.read()
             now = time.monotonic()
             if chunk:
@@ -941,7 +1149,7 @@ def collect_reply(link, incoming, capture, save, on_packet, should_stop, idle_ti
                     # A quiet link may have left a damaged packet waiting.
                     packets = reader.feed(chunk, stalled=not chunk)
                 except ProtocolError:
-                    if capture.header is None and capture.end is None:
+                    if capture.header is None and capture.end is None and not reader.buffer.startswith(MAGIC):
                         raise ProtocolError(not_firmware(reader.buffer)) from None
                     raise
                 for kind, payload in packets:
@@ -951,7 +1159,7 @@ def collect_reply(link, incoming, capture, save, on_packet, should_stop, idle_ti
                     if kind == "H":
                         if capture.header.get("mode") == "ram":
                             idle_timeout = max(idle_timeout, ram_seconds(capture) + 5)
-                        elif capture.header.get("protocol", 0) >= 4 and not stopping:
+                        elif not stopping:
                             resender = Resender(link)
                     if answer and resender is not None:
                         resender.answered(capture.resent[-1])
@@ -972,19 +1180,15 @@ def collect_reply(link, incoming, capture, save, on_packet, should_stop, idle_ti
 
 
 def can_resend(capture):
-    """Whether the capturer still holds this capture's frames: a snapshot
-    from protocol 3, a stream's history ring from protocol 4."""
-    header = capture.header or {}
-    protocol = header.get("protocol", 0)
-    return "next" in (capture.end or {}) and (
-        header.get("mode") == "ram" and protocol >= 3 or header.get("mode") == "stream" and protocol >= 4)
+    """Only completed captures have a final frame index for recovery."""
+    return "next" in (capture.end or {}) and (capture.header or {}).get("mode") in ("ram", "stream")
 
 
 def recover(link, capture, save=None, on_packet=None, rounds=3):
     """Ask the capturer again for frames of the last capture that USB lost.
 
-    Protocol 3 keeps a snapshot in capturer RAM until the next capture, and
-    protocol 4 a stream's newest frames (its history ring), and answers
+    The capturer keeps a snapshot in RAM or a stream's newest frames (its
+    history ring) until the next capture and answers
     'resend first=N frames=M' with the frames it holds. The replies join
     `capture` and go to `save` too, so the .pdmcap file loads complete.
     Gives up after `rounds`, or when a round brings nothing (frames the FPGA
@@ -1017,6 +1221,39 @@ def ram_seconds(capture):
     if capture.header.get("frames"):
         frames = min(frames, capture.header["frames"])
     return frames / capture.rate_hz
+
+
+def update_flash(link, flash, calibration_id, restore=False):
+    """Update against the generation the operator reviewed; never retry a write."""
+    key = validate_calibration_id(calibration_id)
+    if flash.get("state") not in ("empty", "ready", "mismatch"):
+        raise ProtocolError("User Flash or microphone scan unavailable")
+    if restore and key != flash.get("factory"):
+        raise ProtocolError("Factory profile changed")
+    command = "cal-%s %s %d" % ("restore" if restore else "write", key, flash["generation"])
+    reply = run_command(link, command, idle_timeout=15).end or {}
+    if reply.get("stop") != "saved":
+        raise ProtocolError(reply.get("error", "Flash update was not acknowledged"))
+    info = read_info(link)
+    current = info.get("flash", {})
+    if (current.get("active") != key or current.get("state") != "ready" or
+            current.get("factory") != (flash.get("factory") or key)):
+        raise ProtocolError("Flash readback failed; refresh device info before retrying")
+    return info
+
+
+def save_delay(link, flash, taps):
+    values = ",".join(map(str, taps))
+    if len(parse_delay(values, 32)) != len(flash.get("delay", [])):
+        raise ValueError("expected one delay per physical microphone")
+    cmd = "delay-save %d %s" % (flash["generation"], values)
+    reply = run_command(link, cmd, idle_timeout=15).end or {}
+    if reply.get("stop") != "saved":
+        raise ProtocolError(reply.get("error", "Delay update was not acknowledged"))
+    info = read_info(link)
+    if info.get("flash", {}).get("delay") != list(taps):
+        raise ProtocolError("Delay readback failed; refresh device info before retrying")
+    return info
 
 
 def read_info(link):
@@ -1086,6 +1323,8 @@ def record(args, mode):
     try:
         info = read_info(link)
         mics = parse_mics(args.mics, info["mics"])
+        channel_map = parse_map(args.channel_map, info["mics"])
+        delay = parse_delay(args.delay, info["mics"])
         pcm_format = parse_format(args.format or ("16" if mode == "stream" else "24"))
         rate = parse_rate(args.rate)
         rate_hz = RATES_HZ[rate]
@@ -1116,8 +1355,13 @@ def record(args, mode):
         else:
             print("Capturing into %s RAM..." % capturer_name(info), file=sys.stderr)
         with open(path, "wb") as save:
-            capture = run_command(link, capture_command(mode == "snapshot", rate, pcm_format,
-                                                        mics, frames),
+            command = capture_command(mode == "snapshot", rate, pcm_format, mics, frames,
+                                      dc_block=args.dc_block, channel_map=channel_map,
+                                      exclude_disconnected=args.exclude_disconnected,
+                                      polarity=args.invert, calibration=args.calibration, delay=delay,
+                                      fir=FIR_PROFILES.index(args.fir), spike=args.spike, agc=args.agc,
+                                      mute=args.mute, limit=args.limit, phase=args.phase)
+            capture = run_command(link, command,
                                   save, Progress())
             if capture.usb_lost() and can_resend(capture):
                 print("\nAsking again for %d frames that USB lost..." % capture.usb_lost(),
@@ -1158,12 +1402,12 @@ def export(capture, prefix, per_mic, start=None, seconds=None):
         raise ValueError("no frames in that window")
     if per_mic:
         write_wavs(capture, [("%s_mic%02d.wav" % (prefix, mic), [position])
-                             for position, mic in enumerate(capture.channels)], a, b)
+                             for position, mic in enumerate(capture.physical_mics)], a, b)
         print("Wrote %d WAV files %s_micNN.wav" % (len(capture.channels), prefix))
     else:
         write_wav(capture, prefix + ".wav", a, b)
         print("Wrote %s.wav: %d channels (mics %s)" % (prefix, len(capture.channels),
-                                                       mic_ranges(capture.channels)))
+                                                       ",".join(map(str, capture.physical_mics))))
 
 
 def main(argv=None):
@@ -1175,6 +1419,22 @@ def main(argv=None):
                        ("snapshot", "record into capturer RAM at full rate, then upload")):
         sub = commands.add_parser(name, help=text)
         sub.add_argument("--mics", default="0-7", help="e.g. 0-7, 0,2,5 or all (default 0-7)")
+        sub.add_argument("--map", dest="channel_map", help="output slot to physical mic, e.g. 2,1,0")
+        sub.add_argument("--delay", help="physical mic delays in 2.4 MHz ticks, e.g. 0,2,1 (rest zero)")
+        sub.add_argument("--fir", choices=FIR_PROFILES, default="flat")
+        sub.add_argument("--spike", type=int, help="FPGA spike threshold, S16 units (0 disables)")
+        sub.add_argument("--mute", type=lambda n: int(n, 0), default=0, help="physical soft mute mask")
+        sub.add_argument("--limit", type=int, default=0, help="linked FPGA ceiling, 1..32767 S16, 0 off")
+        sub.add_argument("--phase", type=lambda n: int(n, 0), default=0,
+                         help="odd/even PDM delays, 5..9 ticks per nibble (default 0x88)")
+        sub.add_argument("--agc", type=int, choices=AGC_TARGETS, default=0,
+                         help="linked peak target in dB below full scale (0 off)")
+        sub.add_argument("--dc-block", type=int, choices=DC_HZ, default=0, help="approx. Hz; 0 bypasses")
+        sub.add_argument("--invert", type=lambda s: int(s, 0), default=0, help="physical mic bit mask")
+        sub.add_argument("--calibration", type=lambda s: s if s == "off" else validate_calibration_id(s),
+                         help="SD calibration ID or off (default: automatic User Flash)")
+        sub.add_argument("--exclude-disconnected", action="store_true",
+                         help="omit slots routed to suspected disconnected physical inputs")
         sub.add_argument("--rate", default="48", help="kHz: 8, 16, 24, 32 or 48 (default 48)")
         sub.add_argument("--format", help="16, 24, 32 or a format code (0x02, 0x04, 0x05) "
                                           "(default 16 for stream, 24 for snapshot)")

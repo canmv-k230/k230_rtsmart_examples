@@ -8,7 +8,7 @@ RAM snapshot), and watch the channels scroll in, or open a saved .pdmcap
 capture. One channel per mic on a shared time axis, a Link row that marks
 missing frames and counts the errors the capturer reports, and a Measure
 panel with the A and B cursors and each mic's level. Gain sets each mic's
-gain in dB for the next capture (the FPGA applies it); a channel shows a
+gain in dB before capture or live on supported FPGA images; a channel shows a
 gain that is not 0 dB under its name.
 
 Mouse: click places cursor A, drag selects from A to B, Shift-click moves
@@ -21,32 +21,37 @@ Keys: R start/stop, Space play/stop, Cmd/Ctrl-1 or = zoom in, -3 or -
 zoom out, -F fit, -E zoom to A-B, Left/Right pan, Cmd/Ctrl-A select all,
 Esc clear.
 
-Needs PyQt6, pyqtgraph, numpy and pyserial, and pdm_capture.py beside it;
+Needs PyQt6, pyqtgraph, numpy and pyserial, and pdm_capture.py beside it.
+Monitor and Voice Enhance also use pdm_voice.py and SciPy;
 see README.md beside it. Recordings go to build/capture under the current
 directory, as the command line's do, or to the folder File > Recordings
 Folder chose.
 """
 
+import atexit
 import json
 import math
 import os
+import queue
 import shutil
 import sys
+import tempfile
 import threading
 import time
+import wave
 
 os.environ.setdefault("PYQTGRAPH_QT_LIB", "PyQt6")
 
 import numpy as np
 from PyQt6.QtCore import (QBuffer, QByteArray, QEvent, QIODevice, QPointF, QRectF, QSize, Qt,
                           QSettings, QThread, QTimer, pyqtSignal)
-from PyQt6.QtGui import (QAction, QColor, QFont, QIcon, QKeySequence, QPainter, QPalette, QPen,
+from PyQt6.QtGui import (QAction, QActionGroup, QColor, QFont, QIcon, QKeySequence, QPainter, QPalette, QPen,
                          QPixmap, QPolygonF)
 from PyQt6.QtMultimedia import QAudioFormat, QAudioSink, QMediaDevices
 from PyQt6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog,
-                             QDialogButtonBox, QDockWidget, QDoubleSpinBox, QFileDialog,
+                             QDialogButtonBox, QDockWidget, QDoubleSpinBox, QFileDialog, QSpinBox,
                              QGridLayout, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMainWindow,
-                             QMessageBox, QPushButton, QScrollArea, QScrollBar, QSizePolicy,
+                             QMenu, QMessageBox, QPushButton, QScrollArea, QScrollBar, QSizePolicy,
                              QTableWidget, QTableWidgetItem, QToolBar, QToolButton, QToolTip,
                              QVBoxLayout, QWidget)
 from pyqtgraph.functions import arrayToQPath
@@ -54,6 +59,7 @@ from pyqtgraph.functions import arrayToQPath
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import pdm_capture as pc  # noqa: E402
+from pdm_spectrum_gui import SpectrumDock  # noqa: E402
 
 CAPTURE_DIR = os.path.join("build", "capture")  # Under the current directory, unless set.
 PANEL_W = 156      # Channel names.
@@ -65,6 +71,31 @@ DURATIONS = ((0, "Until stop"), (0.1, "0.1 s"), (0.5, "0.5 s"), (1, "1 s"), (2, 
              (5, "5 s"), (10, "10 s"), (30, "30 s"), (60, "1 min"), (120, "2 min"),
              (300, "5 min"), (600, "10 min"))
 GAIN_MIN_DB = -60.0   # The Gain dialog's lowest setting short of mute.
+MAX_RECENT = 8
+MOD_KEY = "Cmd" if sys.platform == "darwin" else "Ctrl"
+FIR_NAMES = ("Flat", "Plain", "Voice 2.8 kHz", "Voice 6.5 kHz")
+GAIN_PRESETS = (
+    ("0 dB (Unity)", pc.GAIN_UNITY),
+    ("+6 dB", pc.gain_from_db(6.0)),
+    ("+12 dB", pc.gain_from_db(12.0)),
+    ("+18 dB", pc.gain_from_db(18.0)),
+    ("+24 dB (Max)", 65535),
+    ("-6 dB", pc.gain_from_db(-6.0)),
+    ("Mute All", 0),
+)
+
+
+def mod_shortcut(text):
+    """Format a shortcut label using Cmd on macOS and Ctrl elsewhere."""
+    return text.replace("Ctrl", MOD_KEY)
+
+
+PLAYBACK_MODES = (
+    ("raw", "Raw", "Fixed playback gain; 0 dB preserves the recorded AC level"),
+    ("normalize", "Normalize", "Scale the selection to 90% peak, including background noise"),
+    ("voice", "Voice Enhance", "80 Hz high-pass, adaptive expansion, linked AGC and peak limiting"),
+    ("monitor", "Monitor", "80 Hz high-pass, fixed output gain and -1 dBFS stereo peak limiter"),
+)
 
 # Colors from the dataviz reference palette: chrome, the eight categorical
 # hues in their validated order (mic N takes hue N mod 8, and its name tag
@@ -116,16 +147,121 @@ def make_palette(c):
     return palette
 
 
+_QSS_ICON_DIR = None
+_QSS_ICONS = {}
+
+
+def qss_icon(kind, color):
+    """Cached HiDPI PNG icon path (forward-slash URL) for QSS subcontrols."""
+    global _QSS_ICON_DIR
+    hex_color = color.name() if isinstance(color, QColor) else str(color)
+    key = (kind, hex_color)
+    if key in _QSS_ICONS and os.path.exists(_QSS_ICONS[key]):
+        return _QSS_ICONS[key]
+    if _QSS_ICON_DIR is None:
+        _QSS_ICON_DIR = tempfile.mkdtemp(prefix="pdm_gui_icons_")
+        atexit.register(shutil.rmtree, _QSS_ICON_DIR, True)
+    path = os.path.join(_QSS_ICON_DIR, f"{kind}_{hex_color.lstrip('#')}.png")
+    c = QColor(hex_color)
+    pm = QPixmap(24, 24)
+    pm.fill(Qt.GlobalColor.transparent)
+    p = QPainter(pm)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing)
+    if kind == "chevron":
+        pen = QPen(c, 2.4, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
+        p.setPen(pen)
+        p.drawPolyline(QPolygonF([QPointF(5.5, 9.0), QPointF(12.0, 15.5), QPointF(18.5, 9.0)]))
+    elif kind == "check":
+        pen = QPen(c, 2.8, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
+        p.setPen(pen)
+        p.drawPolyline(QPolygonF([QPointF(4.5, 12.5), QPointF(9.5, 17.5), QPointF(19.5, 6.5)]))
+    elif kind == "dot":
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(c)
+        p.drawEllipse(QRectF(6.5, 6.5, 11.0, 11.0))
+    p.end()
+    pm.save(path, "PNG")
+    url_path = path.replace("\\", "/")
+    _QSS_ICONS[key] = url_path
+    return url_path
+
+
 def stylesheet(c):
     names = {name: value.name() for name, value in c.items() if isinstance(value, QColor)}
+    names.update(
+        chevron=qss_icon("chevron", c["text2"]),
+        chevron_accent=qss_icon("chevron", c["accent"]),
+        chevron_disabled=qss_icon("chevron", c["grid"]),
+        check=qss_icon("check", c["accent"]),
+        check_sel=qss_icon("check", "#ffffff"),
+        dot=qss_icon("dot", c["accent"]),
+        dot_sel=qss_icon("dot", "#ffffff"),
+    )
     return """
+QMenuBar {{ background: {chrome}; color: {text}; border-bottom: 1px solid {baseline};
+            padding: 2px 6px; spacing: 2px; }}
+QMenuBar::item {{ background: transparent; padding: 4px 9px; border-radius: 4px; }}
+QMenuBar::item:selected {{ background: {panel}; }}
+QMenuBar::item:pressed {{ background: {chosen}; color: {text}; }}
+QMenu {{ background: {panel}; color: {text}; border: 1px solid {baseline}; padding: 4px 0px; }}
+QMenu::item {{ padding: 5px 24px 5px 26px; }}
+QMenu::item:selected {{ background: {accent}; color: #ffffff; }}
+QMenu::item:disabled {{ color: {text2}; }}
+QMenu::item:disabled:selected {{ background: transparent; color: {text2}; }}
+QMenu::icon {{ padding-left: 7px; }}
+QMenu::indicator {{ width: 14px; height: 14px; margin-left: 6px; }}
+QMenu::indicator:non-exclusive:checked {{ image: url("{check}"); }}
+QMenu::indicator:non-exclusive:checked:selected {{ image: url("{check_sel}"); }}
+QMenu::indicator:exclusive:checked {{ image: url("{dot}"); }}
+QMenu::indicator:exclusive:checked:selected {{ image: url("{dot_sel}"); }}
+QMenu::separator {{ height: 1px; background: {baseline}; margin: 4px 10px; }}
 QToolBar {{ background: {chrome}; border: none; border-bottom: 1px solid {baseline};
-           padding: 4px 6px; spacing: 2px; }}
-QToolBar::separator {{ background: {baseline}; width: 1px; margin: 6px 5px; }}
-QToolButton {{ color: {text}; border: 1px solid transparent; border-radius: 5px; padding: 2px 5px; }}
+           padding: 4px 4px; spacing: 1px; }}
+QToolBar::separator {{ background: {baseline}; width: 1px; margin: 6px 3px; }}
+QToolButton {{ color: {text}; border: 1px solid transparent; border-radius: 4px; padding: 2px 4px; }}
 QToolButton:hover {{ background: {panel}; border-color: {baseline}; }}
 QToolButton:checked {{ background: {chosen}; border-color: {accent}; }}
 QToolButton:disabled {{ color: {text2}; }}
+QComboBox {{ background: {field}; color: {text}; border: 1px solid {baseline}; border-radius: 4px;
+             padding: 1px 4px 1px 6px; min-height: 22px; max-height: 22px; }}
+QComboBox:hover, QComboBox:focus, QComboBox:on {{ border-color: {accent}; }}
+QComboBox:disabled {{ background: {chrome}; color: {text2}; border-color: {grid}; }}
+QComboBox::drop-down {{ subcontrol-origin: padding; subcontrol-position: top right; width: 18px;
+                        border: none; border-top-right-radius: 4px; border-bottom-right-radius: 4px; }}
+QComboBox::down-arrow {{ image: url("{chevron}"); width: 11px; height: 11px; }}
+QComboBox::down-arrow:on {{ image: url("{chevron_accent}"); }}
+QComboBox::down-arrow:disabled {{ image: url("{chevron_disabled}"); }}
+QComboBox QAbstractItemView {{ background: {panel}; color: {text}; border: 1px solid {baseline};
+                               selection-background-color: {accent}; selection-color: #ffffff;
+                               outline: 0; padding: 2px 0px; }}
+QLineEdit {{ background: {field}; color: {text}; border: 1px solid {baseline}; border-radius: 4px;
+             padding: 1px 6px; min-height: 22px; max-height: 22px; }}
+QLineEdit:hover {{ border-color: {text2}; }}
+QLineEdit:focus {{ border-color: {accent}; }}
+QLineEdit:disabled {{ background: {chrome}; color: {text2}; border-color: {grid}; }}
+QLineEdit[state="warning"] {{ border-color: {warning}; }}
+QLineEdit[state="error"] {{ border-color: {critical}; background: {chosen}; }}
+QToolButton#icon_btn {{ background: {field}; color: {text}; border: 1px solid {baseline};
+                        border-radius: 4px; padding: 2px; min-width: 22px; max-width: 22px;
+                        min-height: 22px; max-height: 22px; }}
+QToolButton#icon_btn:hover {{ border-color: {accent}; background: {panel}; }}
+QToolButton#icon_btn:disabled {{ background: {chrome}; border-color: {grid}; }}
+QToolButton#pill_button {{ background: {field}; color: {text}; border: 1px solid {baseline};
+                          border-radius: 4px; padding: 1px 18px 1px 6px;
+                          min-height: 22px; max-height: 22px; }}
+QToolButton#pill_button:hover {{ background: {panel}; border-color: {accent}; }}
+QToolButton#pill_button:pressed {{ background: {chosen}; border-color: {accent}; }}
+QToolButton#pill_button:disabled {{ background: {chrome}; color: {text2}; border-color: {grid}; }}
+QToolButton#pill_button[state="active"] {{ background: {chosen}; border-color: {accent}; }}
+QToolButton#pill_button[state="warning"] {{ background: {chosen}; border-color: {warning}; }}
+QToolButton#pill_button[state="live"] {{ background: {chosen}; border-color: {good}; }}
+QToolButton#pill_button[state="error"] {{ background: {chosen}; border-color: {critical}; color: {critical}; }}
+QToolButton#pill_button::menu-button {{ subcontrol-origin: padding; subcontrol-position: top right;
+                                        border: none; width: 16px;
+                                        border-top-right-radius: 4px; border-bottom-right-radius: 4px; }}
+QToolButton#pill_button::menu-button:hover {{ background: {panel}; border-left: 1px solid {baseline}; }}
+QToolButton#pill_button::menu-arrow {{ image: url("{chevron}"); width: 11px; height: 11px; }}
+QToolButton#pill_button::menu-arrow:disabled {{ image: url("{chevron_disabled}"); }}
 QLabel#caption {{ color: {text2}; font-size: 11px; }}
 QLabel#section {{ color: {text2}; font-size: 11px; font-weight: bold; padding-top: 10px; }}
 QDockWidget::title {{ background: {chrome}; padding: 6px 8px; border-bottom: 1px solid {baseline}; }}
@@ -190,6 +326,9 @@ def make_icon(kind, color):
         shade = QColor(color)
         shade.setAlpha(110)
         p.fillRect(QRectF(7.5, 7, 7, 8), shade)
+    elif kind == "spectrum":
+        for x, y in ((3, 16), (6, 11), (9, 4), (12, 9), (15, 14), (18, 7)):
+            line(x, y, x, 19)
     elif kind == "measure":
         dashed = QPen(color, 1.5, Qt.PenStyle.DashLine)
         p.setPen(dashed)
@@ -207,6 +346,38 @@ def make_icon(kind, color):
     elif kind == "refresh":
         p.drawArc(QRectF(4, 4, 14, 14), 60 * 16, 280 * 16)
         poly((14, 2.5), (14.8, 6.2), (11, 7))
+    elif kind == "open":
+        poly((3, 7), (3, 17), (19, 17), (19, 8.5), (11, 8.5), (9.5, 6), (3, 6), (3, 7))
+    elif kind == "save":
+        p.drawRoundedRect(QRectF(4, 4, 14, 14), 2, 2)
+        poly((7, 4), (7, 9), (14, 9), (14, 4))
+        p.drawRect(QRectF(7, 13, 8, 5))
+    elif kind == "export":
+        poly((4, 13), (4, 18), (18, 18), (18, 13))
+        line(11, 13.5, 11, 4.5)
+        poly((7.5, 8), (11, 4.5), (14.5, 8))
+    elif kind == "gain":
+        for x, y in ((5.5, 9), (11, 14), (16.5, 7)):
+            line(x, 4, x, 18)
+            p.setBrush(color)
+            p.drawEllipse(QRectF(x - 2, y - 2, 4, 4))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+    elif kind == "routing":
+        line(4, 7, 18, 7)
+        poly((15, 4.5), (18, 7), (15, 9.5))
+        line(18, 15, 4, 15)
+        poly((7, 12.5), (4, 15), (7, 17.5))
+    elif kind == "delay":
+        p.drawEllipse(QRectF(3.5, 3.5, 15, 15))
+        line(11, 6.5, 11, 11)
+        line(11, 11, 14.5, 13)
+    elif kind == "flash":
+        poly((12.5, 3.5), (6.5, 12), (11.5, 12), (9.5, 18.5), (15.5, 10), (10.5, 10), (12.5, 3.5))
+    elif kind == "shortcuts":
+        p.drawRoundedRect(QRectF(2.5, 5.5, 17, 11), 2, 2)
+        for x in (6, 9.5, 13, 16):
+            line(x, 9, x, 9)
+        line(7, 13, 15, 13)
     p.end()
     return QIcon(pixmap)
 
@@ -261,14 +432,22 @@ class TrackStore:
 
     def __init__(self, header):
         self.header = header
-        self.channels = [mic for mic in range(32) if header["mask"] >> mic & 1]
+        # Samples stay in enabled slot order. Labels, gain, stereo side and
+        # individual WAV filenames follow the physical mic in that slot.
+        self.slots = [slot for slot in range(32) if header["mask"] >> slot & 1]
+        mapping = header.get("map", ())
+        self.channels = [mapping[i] if i < len(mapping) else i for i in self.slots]
+        self.remapped = any(slot != mic for slot, mic in enumerate(mapping))
+        self.dc_block = pc.DC_HZ[header.get("dc", 0)]
         self.nch = len(self.channels)
         self.rate = pc.RATES_HZ[header["rate"]]
         self.bits = pc.FORMAT_BITS.get(header["format"], 24)
         self.sample_bytes = header["sample_bytes"]
         self.gains = pc.header_gains(header)  # Q4.12 per FPGA mic; 4096 without 'gain'.
-        # PDM full scale (+-4,000,000 in 24 bits), so 1.0 means 100% ones density.
-        self.full_scale = 4_000_000 * 2.0 ** (self.bits - 24)
+        self.gain_changes = set()
+        self.gain_events_seen = 0
+        self.gain_live = False
+        self.full_scale = pc.dc_full_scale(header)
         self.dtype = np.int16 if self.sample_bytes == 2 else np.int32
         self.base = None       # Frame index of row 0.
         self.length = 0        # Rows, gaps included.
@@ -426,6 +605,8 @@ class TrackStore:
     def gain_label(self, track):
         """The track's gain as '+6.02 dB' or 'mute'; '' at 0 dB."""
         mic = self.channels[track]
+        if not self.gain_live and mic in self.gain_changes:
+            return "Varies"
         gain = self.gains[mic] if mic < len(self.gains) else pc.GAIN_UNITY
         return "" if gain == pc.GAIN_UNITY else pc.fmt_gain(gain)
 
@@ -490,6 +671,11 @@ def store_from_capture(capture, store=None, runs_done=0):
         runs = sorted(runs, key=lambda run: run[0])
     for first, count, payload in runs:
         store.add_run(first, count, payload)
+    for event in capture.gain_events[store.gain_events_seen:]:
+        store.gain_events_seen += 1
+        if "gain" in event:
+            store.gain_changes.update(m for m, g in enumerate(event["gain"]) if store.gains[m] != g)
+            store.gains = event["gain"]
     return store, runs_now
 
 
@@ -504,7 +690,7 @@ def error_count(capture):
 
 
 def status_text(header, status):
-    """The state line while recording, from a protocol-2 'S' status."""
+    """The state line while recording, from an 'S' status."""
     if header.get("mode") == "ram":
         return "Capturing into RAM · %s · %s s" % (pc.fmt_bytes(status["ram_used"]),
                                                    pc.fmt_seconds(round(status["elapsed_us"] / 1e6, 1)))
@@ -541,7 +727,8 @@ def make_demo_capture(seconds=3.0, rate=4, pcm_format=0x04, mics=tuple(range(8))
                       "mask": sum(1 << m for m in mics), "frames": 0}
     frames = int(seconds * rate_hz)
     t = np.arange(frames) / rate_hz
-    scale = 4_000_000 * 2.0 ** (pc.FORMAT_BITS[pcm_format] - 24)
+    capture.header["map_version"] = 4
+    scale = pc.dc_full_scale(capture.header)
     rng = np.random.default_rng(1)
     columns = []
     for k, mic in enumerate(mics):
@@ -579,7 +766,7 @@ class ViewState:
         self.selection = None  # (a, b) rows.
         self.playhead = None
         self.follow = False    # Keep the newest data in view while recording.
-        self.fit = True        # Vertical: fit each track, or PDM full scale.
+        self.vertical_scale = "shared"
         self.track_h = 104
         self.auto_height = True  # Share the window height between tracks.
 
@@ -591,10 +778,19 @@ class Recorder(QThread):
     are Q4.12 values of mics 0, 1, 2, ...; fitted to the mics the 'info'
     reports (0 dB for any it does not list)."""
 
-    def __init__(self, port, settings, path, link_factory=None, gains=None):
+    def __init__(self, port, settings, path, link_factory=None, gains=None,
+                 dc_block=0, channel_map=None, exclude_disconnected=False, polarity=0, calibration=None,
+                 delay=None, fir=0, spike=None, agc=0, mute=0, limit=0, phase=0):
         super().__init__()
         self.port, self.settings, self.path = port, settings, path
         self.gains = list(gains or ())
+        self.dc_block = dc_block
+        self.channel_map = list(channel_map or ())
+        self.exclude_disconnected = exclude_disconnected
+        self.polarity, self.calibration = polarity, calibration
+        self.delay = delay
+        self.fir, self.spike, self.agc = fir, spike, agc
+        self.mute, self.limit, self.phase = mute, limit, phase
         self.link_factory = link_factory or pc.open_port
         self.info = None     # The capturer's 'info' header.
         self.command = None
@@ -602,6 +798,13 @@ class Recorder(QThread):
         self.error = None
         self.closing = None  # Thread closing the capture file (see run).
         self._stop = False
+        self.gain_requests = queue.SimpleQueue()
+
+    def next_gain(self):
+        try:
+            return self.gain_requests.get_nowait()
+        except queue.Empty:
+            return None
 
     def request_stop(self):
         self._stop = True
@@ -618,17 +821,32 @@ class Recorder(QThread):
                     raise pc.ProtocolError("this FPGA image has %d mics (0-%d)" % (
                         info["mics"], info["mics"] - 1)) from None
                 count = info["mics"]
+                if self.mute >> count:
+                    raise pc.ProtocolError("Mute mask exceeds the physical mic count")
+                for setting, bit, name in ((self.mute, 0x2000, "Mute"), (self.limit, 0x4000, "Limiter"),
+                                           (self.phase, 0x8000, "RX phase")):
+                    if setting and not info.get("audio_caps", 0) & bit:
+                        raise pc.ProtocolError(name + " not supported by this FPGA")
                 gains = (self.gains + [pc.GAIN_UNITY] * count)[:count]
-                self.command = pc.capture_command(ram, rate, pcm_format, mics, frames, gains)
+                if len(self.channel_map) > count:
+                    raise pc.ProtocolError("Channel map exceeds this FPGA's %d slots. "
+                                           "Review DC / Map before recording." % count)
+                if self.delay is not None and (len(self.delay) != count or
+                                               "delay" not in info.get("flash", {})):
+                    raise pc.ProtocolError("Delay table does not match this FPGA. Review DC / Map.")
+                self.command = pc.capture_command(ram, rate, pcm_format, mics, frames, gains,
+                                                  self.dc_block, self.channel_map, self.exclude_disconnected,
+                                                  self.polarity, self.calibration, self.delay,
+                                                  self.fir, self.spike, self.agc, self.mute, self.limit, self.phase)
 
                 def seen(capture, kind):
                     self.capture = capture
 
                 save = open(self.path, "wb")
                 try:
-                    # A protocol-4 stream asks again for lost frames as it runs.
+                    # Streams ask again for lost frames as they run.
                     self.capture = pc.run_command(link, self.command, save, seen,
-                                                  lambda: self._stop)
+                                                  lambda: self._stop, gain_request=self.next_gain)
                     # What USB still lacks, from capturer RAM.
                     pc.recover(link, self.capture, save, seen)
                 finally:
@@ -682,24 +900,64 @@ class Player:
     def playing(self):
         return self.sink is not None
 
-    def play(self, store, a, b, tracks, normalize, done):
+    @staticmethod
+    def mix_pcm(store, a, b, tracks, mode, gain_db=0):
+        if mode == "monitor":
+            from pdm_voice import monitor
+            missing = store.header.get("disconnected", 0)
+            tracks = [t for t in tracks if not (missing >> store.channels[t]) & 1]
+            if not tracks:
+                raise ValueError("No connected microphones in the monitor selection")
+        # Mix by physical side, not slot. Selecting just one side gives mono.
+        left = [t for t in tracks if store.channels[t] % 2 == 0]
+        right = [t for t in tracks if store.channels[t] % 2 == 1]
+        stereo = np.zeros((b - a, 2), dtype=np.float64)
+        if mode == "voice":
+            from pdm_voice import enhance
+
+        # Gaps stay silent and cannot contaminate the DC estimate or filter state.
+        start = a
+        for gap, end in [*store.missing, (b, b)]:
+            stop = min(gap, b)
+            if start < stop:
+                mix = stereo[start - a:stop - a]
+                for side, group in enumerate((left or right, right or left)):
+                    mix[:, side] = store.data[start:stop, group].mean(axis=1)
+                mix -= mix.mean(axis=0)
+                if mode == "voice":
+                    mix /= store.full_scale
+                    mix[:] = enhance(mix, store.rate)
+                elif mode == "monitor":
+                    mix /= store.full_scale
+                    mix[:] = monitor(mix, store.rate, gain_db, high_pass=store.dc_block != 80)
+            if gap >= b:
+                break
+            start = max(start, end)
+
+        if mode == "normalize":
+            peak = np.abs(stereo).max()
+            if peak:
+                stereo *= 0.9 / peak
+        elif mode == "raw":
+            stereo *= 10 ** (gain_db / 20) / store.full_scale
+        elif mode not in ("voice", "monitor"):
+            raise ValueError("Unknown playback mode")
+        stereo *= 32767
+        np.rint(stereo, out=stereo)
+        return np.clip(stereo, -32768, 32767, out=stereo).astype("<i2")
+
+    @staticmethod
+    def write_mix(path, store, a, b, tracks, mode, gain_db):
+        pcm = Player.mix_pcm(store, a, b, tracks, mode, gain_db)
+        with wave.open(os.fspath(path), "wb") as wav:
+            wav.setparams((2, 2, store.rate, len(pcm), "NONE", "not compressed"))
+            wav.writeframes(memoryview(pcm).cast("B"))
+
+    def play(self, store, a, b, tracks, mode, done, gain_db=0):
         self.stop()
         if b - a < 2 or not tracks:
             return False
-        block = store.data[a:b, tracks].astype(np.float64)
-        block -= block.mean(axis=0)  # Mics carry a DC offset.
-        mics = [store.channels[t] for t in tracks]
-        left = [i for i, m in enumerate(mics) if m % 2 == 0]
-        right = [i for i, m in enumerate(mics) if m % 2 == 1]
-        if left and right:
-            # Even mics are the L side of each lane, odd mics the R side.
-            stereo = np.stack([block[:, left].mean(axis=1), block[:, right].mean(axis=1)], axis=1)
-        else:
-            mono = block.mean(axis=1)
-            stereo = np.stack([mono, mono], axis=1)
-        peak = np.abs(stereo).max()
-        gain = (0.9 / peak if peak else 0) if normalize else 1 / store.full_scale
-        pcm = np.clip(stereo * gain * 32767, -32768, 32767).astype("<i2")
+        pcm = self.mix_pcm(store, a, b, tracks, mode, gain_db)
         fmt = QAudioFormat()
         fmt.setSampleRate(store.rate)
         fmt.setChannelCount(2)
@@ -883,7 +1141,7 @@ class LoadMeter(QWidget):
     def __init__(self, window):
         super().__init__()
         self.window = window
-        self.setFixedSize(150, 30)
+        self.setFixedSize(128, 28)
         self.text, self.fraction = "", None
 
     def set(self, text, fraction=None):
@@ -949,7 +1207,7 @@ class TracksCanvas(QWidget):
             p.setPen(c["text2"])
             p.drawText(QRectF(PANEL_W, 0, self.width() - PANEL_W, self.height()),
                        Qt.AlignmentFlag.AlignCenter,
-                       "Press Start (R) to capture, or open a capture (Cmd/Ctrl-O).")
+                       f"Press Start (R) to capture, or open a capture ({MOD_KEY}+O).")
             return
         plot_w = max(1, self.width() - PANEL_W)
         th = view.track_h
@@ -965,10 +1223,19 @@ class TracksCanvas(QWidget):
 
     def y_range(self, track):
         store, view = self.window.store, self.window.view
-        if not view.fit or store.lo[track] > store.hi[track]:
+        if view.vertical_scale == "full" or store.lo[track] > store.hi[track]:
             limit = store.full_scale * 1.06
             return -limit, limit
         lo, hi = float(store.lo[track]), float(store.hi[track])
+        if view.vertical_scale == "shared":
+            # Keep the same counts per pixel despite different mic DC offsets.
+            # A floating input must not shrink the populated tracks.
+            missing = store.header.get("disconnected", 0)
+            span = max((store.hi[i] - store.lo[i] for i, mic in enumerate(store.channels)
+                        if not missing >> mic & 1), default=0)
+            half = max(1.0, 0.56 * span, 0.56 * (hi - lo))
+            center = (lo + hi) / 2
+            return center - half, center + half
         if hi - lo < 2:
             pad = max(1.0, abs(lo) * 0.01)
             return lo - pad, hi + pad
@@ -1017,10 +1284,11 @@ class TracksCanvas(QWidget):
         plays = w.audible(track)
         # Channel name: click it to choose what plays.
         self.paint_header(p, top, th, color, track in w.chosen)
-        self.paint_tag(p, QRectF(12, top + 8, 28, 18), color, str(mic), small_bold)
+        self.paint_tag(p, QRectF(12, top + 8, 28, 18), color, str(store.slots[track]), small_bold)
         p.setFont(bold)
-        p.setPen(c["text"] if plays else c["text2"])
-        p.drawText(QPointF(48, top + 22), "Mic %d" % mic)
+        disconnected = store.header.get("disconnected", 0) >> mic & 1
+        p.setPen(c["critical"] if disconnected else c["text"] if plays else c["text2"])
+        p.drawText(QPointF(48, top + 22), "Mic %d%s" % (mic, " !" if disconnected else ""))
         self.paint_speaker(p, PANEL_W - 30, top + 9, c["text"] if plays else c["text2"], plays)
         p.setFont(small)
         p.setPen(c["text2"])
@@ -1318,13 +1586,69 @@ def field(caption, widget):
     """A toolbar control with a small caption above it."""
     box = QWidget()
     layout = QVBoxLayout(box)
-    layout.setContentsMargins(4, 0, 4, 0)
+    layout.setContentsMargins(2, 0, 2, 0)
     layout.setSpacing(1)
     label = QLabel(caption)
     label.setObjectName("caption")
     layout.addWidget(label)
     layout.addWidget(widget)
     return box
+
+
+def _is_text_edit_shortcut(event):
+    """True when a key event belongs to a focused text/number input rather
+    than MainWindow's global playback/navigation shortcuts."""
+    key = event.key()
+    mods = event.modifiers()
+    cmd_mods = mods & (Qt.KeyboardModifier.ControlModifier |
+                       Qt.KeyboardModifier.AltModifier |
+                       Qt.KeyboardModifier.MetaModifier)
+    if key in (Qt.Key.Key_Left, Qt.Key.Key_Right, Qt.Key.Key_Up, Qt.Key.Key_Down,
+               Qt.Key.Key_Home, Qt.Key.Key_End, Qt.Key.Key_Backspace,
+               Qt.Key.Key_Delete, Qt.Key.Key_Return, Qt.Key.Key_Enter,
+               Qt.Key.Key_Escape, Qt.Key.Key_Space):
+        if not (mods & (Qt.KeyboardModifier.AltModifier | Qt.KeyboardModifier.MetaModifier)):
+            return True
+    if not cmd_mods and event.text():
+        return True
+    if mods == Qt.KeyboardModifier.ControlModifier and key in (
+            Qt.Key.Key_A, Qt.Key.Key_C, Qt.Key.Key_V, Qt.Key.Key_X,
+            Qt.Key.Key_Z, Qt.Key.Key_Y):
+        return True
+    return False
+
+
+class SlotsEdit(QLineEdit):
+    """Toolbar slots input that keeps text-editing keys from triggering window
+    shortcuts (R, Space, Left/Right, Home/End, Ctrl+A, Esc)."""
+
+    def __init__(self, text="0-7", parent=None):
+        super().__init__(text, parent)
+        self._last_valid = text
+        self.setPlaceholderText("0-7 or all")
+        self.setProperty("state", "default")
+
+    def event(self, event):
+        if event.type() == QEvent.Type.ShortcutOverride and _is_text_edit_shortcut(event):
+            event.accept()
+            return True
+        return super().event(event)
+
+    def keyPressEvent(self, event):
+        if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+            cleaned = self.text().strip()
+            if cleaned != self.text():
+                self.setText(cleaned)
+            self.clearFocus()
+            return
+        if event.key() == Qt.Key.Key_Escape:
+            try:
+                pc.parse_mics(self.text().strip(), 32)
+            except ValueError:
+                self.setText(self._last_valid)
+            self.clearFocus()
+            return
+        super().keyPressEvent(event)
 
 
 def gain_summary(gains, mic_count):
@@ -1339,17 +1663,20 @@ def gain_summary(gains, mic_count):
 
 
 class GainDialog(QDialog):
-    """Gain of each FPGA mic for the next capture, in dB: a box per mic, one
+    """Gain of each physical FPGA mic in dB: a box per mic, one
     that sets them all, and a reset to 0 dB. The step below GAIN_MIN_DB is
     Mute. gains() gives Q4.12 values; a box left as it was keeps its mic's
     value exactly."""
 
     TOP_DB = math.floor(pc.GAIN_MAX_DB * 100) / 100  # +24.08: 65535.
 
-    def __init__(self, window, gains, mic_count):
+    def __init__(self, window, gains, mic_count, live=None):
         super().__init__(window)
-        self.setWindowTitle("Gain")
+        self.setWindowTitle("Live gain" if live else "Gain")
         self.original = (list(gains) + [pc.GAIN_UNITY] * mic_count)[:mic_count]
+        self.mute_boxes = []
+        info = live or window.port_info.get(window.port_box.currentData(), {})
+        soft_mute = info.get("audio_caps", 0) & 0x2000 or window.mute
         layout = QVBoxLayout(self)
         layout.setSpacing(8)
         note = QLabel("Gain of each mic for the next capture. The FPGA applies it before the clip "
@@ -1357,10 +1684,13 @@ class GainDialog(QDialog):
                       "%d dB mutes." % (self.TOP_DB, GAIN_MIN_DB))
         note.setObjectName("caption")
         note.setWordWrap(True)
+        if live:
+            note.setText("Physical microphones" + ("  |  Calibration: " + live["cal"] if live.get("cal") else ""))
         layout.addWidget(note)
         row = QHBoxLayout()
         self.all_box = self.spin_box()
-        self.all_box.setValue(0.0)
+        if len(set(self.original)) == 1:
+            self.all_box.setValue(self.shown_db(self.original[0]))
         set_all = QPushButton("Set All")
         set_all.setToolTip("Give every mic the gain on the left")
         set_all.clicked.connect(self.set_all)
@@ -1390,14 +1720,48 @@ class GainDialog(QDialog):
                               % (color.name(), ink_for(color).name()))
             box = self.spin_box()
             box.setValue(self.shown_db(gain))
-            column = 3 * (mic // rows)
+            column = (4 if soft_mute else 3) * (mic // rows)
             grid.addWidget(tag, mic % rows, column)
             grid.addWidget(box, mic % rows, column + 1)
+            if soft_mute:
+                mute = QCheckBox("Mute")
+                mute.setToolTip("Physical mic %d: preserve gain and slot, ramp for 256 frames live" % mic)
+                mute.setChecked(bool(window.mute & (1 << mic)))
+                self.mute_boxes.append(mute)
+                grid.addWidget(mute, mic % rows, column + 2)
             if mic // rows:
                 grid.setColumnMinimumWidth(column - 1, 12)  # Between the groups.
             self.boxes.append(box)
         self.shown = [box.value() for box in self.boxes]
+        self.all_box.valueChanged.connect(self.set_all)
         layout.addLayout(grid)
+        if live:
+            controls = QHBoxLayout()
+            self.ramp = QComboBox()
+            self.ramp.addItem("Step", 0)
+            if live["live_gain"] == 2:
+                for frames in (64, 256, 1024):
+                    ms = 1000 * frames / pc.RATES_HZ[live["rate"]]
+                    self.ramp.addItem("%d frames (%.2f ms)" % (frames, ms), frames)
+                self.ramp.setCurrentIndex(2)
+            controls.addWidget(QLabel("Transition"))
+            controls.addWidget(self.ramp)
+            controls.addStretch(1)
+            layout.addLayout(controls)
+            self.result = QLabel("Ready")
+            self.result.setWordWrap(True)
+            layout.addWidget(self.result)
+            buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Apply |
+                                       QDialogButtonBox.StandardButton.Close)
+            self.apply_button = buttons.button(QDialogButtonBox.StandardButton.Apply)
+            self.apply_button.clicked.connect(window.apply_live_gain)
+            if self.mute_boxes:
+                self.apply_button.setText("Apply gain")
+                self.mute_button = buttons.addButton("Apply mute", QDialogButtonBox.ButtonRole.ActionRole)
+                self.mute_button.clicked.connect(window.apply_live_mute)
+            buttons.rejected.connect(self.reject)
+            layout.addWidget(buttons)
+            return
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok |
                                    QDialogButtonBox.StandardButton.Cancel)
         buttons.accepted.connect(self.accept)
@@ -1433,6 +1797,9 @@ class GainDialog(QDialog):
         for box in self.boxes:
             box.setValue(0.0)
 
+    def mute_mask(self):
+        return sum(1 << i for i, box in enumerate(self.mute_boxes) if box.isChecked())
+
     def gains(self):
         """Q4.12 gain of each mic, mic 0 first."""
         gains = []
@@ -1442,6 +1809,495 @@ class GainDialog(QDialog):
                 gain = 0 if value <= box.minimum() else pc.gain_from_db(value)
             gains.append(gain)
         return gains
+
+
+def dc_label(hz):
+    return "%d Hz" % hz if hz else "Off"
+
+
+class FlashDialog(QDialog):
+    """A confirmed write is independent of accepting the routing dialog."""
+
+    def __init__(self, parent, flash=None, cal_id=""):
+        super().__init__(parent)
+        if hasattr(parent, "cal_mode"):
+            self.routing = parent
+            self.window_ui = parent.parent()
+            flash = parent.flash
+            cal_id = parent.cal_edit.text()
+        else:
+            self.routing = None
+            self.window_ui = parent
+            if flash is None:
+                flash = (parent.port_info.get(parent.port_box.currentData()) or {}).get("flash", {})
+            if not cal_id and parent.calibration and parent.calibration != "off":
+                cal_id = parent.calibration
+        self.port = self.window_ui.port_box.currentData()
+        self.setWindowTitle("User Flash calibration")
+        layout = QVBoxLayout(self)
+        self.status = QLabel()
+        self.status.setTextFormat(Qt.TextFormat.PlainText)
+        self.status.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        layout.addWidget(self.status)
+        self.table = QTableWidget(0, 4)
+        self.table.setHorizontalHeaderLabels(["Mic", "Gain Q4.12", "Gain dB", "Inverted"])
+        self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.table.verticalHeader().hide()
+        self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        self.table.setMinimumWidth(440)
+        layout.addWidget(self.table)
+        self.key = QLineEdit(cal_id)
+        self.key.setPlaceholderText("Installed SD calibration ID")
+        layout.addWidget(self.key)
+        row = QHBoxLayout()
+        self.write_btn = QPushButton("Write to Flash")
+        self.restore_btn = QPushButton("Restore factory")
+        for button, callback in ((self.write_btn, self.commit),
+                                 (self.restore_btn, lambda: self.commit(True)),
+                                 (QPushButton("Refresh"), self.refresh),
+                                 (QPushButton("Close"), self.accept)):
+            button.setAutoDefault(False)
+            button.clicked.connect(callback)
+            row.addWidget(button)
+        layout.addLayout(row)
+        self.key.textChanged.connect(self.update_buttons)
+        self.display(flash)
+
+    def display(self, flash):
+        self.flash = flash
+        if self.routing is not None:
+            self.routing.flash = flash
+        state = flash.get("state", "unavailable")
+        active = flash.get("active") or "None"
+        factory = flash.get("factory") or "None"
+        self.status.setText(f"{state.upper()}    Slot {flash.get('slot', '-')}    "
+                            f"Generation {flash.get('generation', '-')}\n"
+                            f"Active: {active}\nFactory: {factory}")
+        gains = flash.get("gain", [])
+        self.table.setRowCount(len(gains))
+        for i, q in enumerate(gains):
+            db = "%.2f" % (20 * math.log10(q / pc.GAIN_UNITY)) if q else "Absent"
+            invert = "Yes" if flash["invert"] & (1 << i) else "No"
+            for col, value in enumerate((i, q, db, invert)):
+                self.table.setItem(i, col, QTableWidgetItem(str(value)))
+        self.update_buttons()
+
+    def update_buttons(self):
+        ok = self.flash.get("state") in ("ready", "empty", "mismatch")
+        factory = self.flash.get("factory")
+        self.restore_btn.setEnabled(ok and bool(factory) and factory != self.flash.get("active"))
+        self.write_btn.setText("Write to Flash" if factory else "Set factory")
+        self.write_btn.setEnabled(ok and bool(self.key.text().strip()))
+
+    def refresh(self):
+        info = self.window_ui.query_info()
+        self.display((info or {}).get("flash", {}))
+
+    def commit(self, restore=False):
+        try:
+            key = pc.validate_calibration_id(self.flash["factory"] if restore else self.key.text().strip())
+        except ValueError as error:
+            QMessageBox.warning(self, "Calibration ID", str(error))
+            return
+        action = "Restore factory calibration" if restore else (
+            "Update active calibration" if self.flash.get("factory") else "Set permanent factory baseline")
+        if QMessageBox.question(self, "User Flash", f"{action} on {self.port}?\n{key}",
+                                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                                QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
+            return
+        try:
+            QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+            link = (self.window_ui.link_factory or pc.open_port)(self.port)
+            try:
+                info = pc.update_flash(link, self.flash, key, restore)
+            finally:
+                link.close()
+        except Exception as error:
+            self.display({})
+            QMessageBox.warning(self, "User Flash", str(error))
+            return
+        finally:
+            QApplication.restoreOverrideCursor()
+        self.window_ui.port_info[self.port] = info
+        self.display(info["flash"])
+        if self.routing is not None:
+            self.routing.cal_mode.setCurrentIndex(0)
+        else:
+            self.window_ui.calibration = None
+            self.window_ui.update_input_controls()
+        self.key.clear()
+        self.status.setText("Verified\n" + self.status.text())
+
+
+class DelayDialog(QDialog):
+    """Values follow physical inputs, never the editable slot permutation."""
+
+    def __init__(self, parent, flash=None, delay=None, use_flash_default=None):
+        super().__init__(parent)
+        if hasattr(parent, "cal_mode"):
+            self.routing = parent
+            self.window_ui = parent.parent()
+            flash = parent.flash
+            delay = parent.delay
+            use_flash_default = parent.cal_mode.currentIndex() == 0
+        else:
+            self.routing = None
+            self.window_ui = parent
+            if flash is None:
+                flash = (parent.port_info.get(parent.port_box.currentData()) or {}).get("flash", {})
+            count = len(flash.get("delay", []))
+            if delay is None:
+                delay = parent.delay if parent.delay and len(parent.delay) == count else None
+            if use_flash_default is None:
+                use_flash_default = parent.calibration is None
+        self.flash = flash
+        self.result_delay = delay
+        self.setWindowTitle("Physical mic delay")
+        layout = QVBoxLayout(self)
+        self.override = QCheckBox("Override calibration delays")
+        self.override.setChecked(delay is not None)
+        layout.addWidget(self.override)
+        grid = QGridLayout()
+        layout.addLayout(grid)
+        self.spins = []
+        stored = flash["delay"]
+        default = stored if use_flash_default else [0] * len(stored)
+        for mic, tap in enumerate(delay or default):
+            col, row = (mic // 8) * 4, mic % 8 + 1
+            if row == 1:
+                for i, title in enumerate(("Mic", "Ticks", "us")):
+                    grid.addWidget(QLabel(title), 0, col + i)
+                if col:
+                    grid.setColumnMinimumWidth(col - 1, 12)
+            spin = QSpinBox()
+            spin.setRange(0, 63)
+            spin.setValue(tap)
+            spin.setAccessibleName("Physical mic %d delay in PDM ticks" % mic)
+            us = QLabel("%.3f" % (tap / 2.4))
+            us.setMinimumWidth(us.fontMetrics().horizontalAdvance("26.250"))
+            spin.valueChanged.connect(lambda t, label=us: label.setText("%.3f" % (t / 2.4)))
+            grid.addWidget(QLabel(str(mic)), row, col)
+            grid.addWidget(spin, row, col + 1)
+            grid.addWidget(us, row, col + 2)
+            self.spins.append(spin)
+        self.zero = QPushButton("Zero all")
+        self.zero.clicked.connect(lambda: self.set_values([0] * len(stored)))
+        self.save = QPushButton("Save to User Flash...")
+        self.save.setAutoDefault(False)
+        self.save.clicked.connect(self.persist)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok |
+                                   QDialogButtonBox.StandardButton.Cancel)
+        buttons.addButton(self.zero, QDialogButtonBox.ButtonRole.ResetRole)
+        buttons.addButton(self.save, QDialogButtonBox.ButtonRole.ActionRole)
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+        self.default = default
+        self.override.toggled.connect(self.toggle)
+        self.toggle(self.override.isChecked())
+
+    def set_values(self, taps):
+        for spin, value in zip(self.spins, taps):
+            spin.setValue(value)
+
+    def toggle(self, enabled):
+        if not enabled:
+            self.set_values(self.default)
+        for control in [*self.spins, self.zero, self.save]:
+            control.setEnabled(enabled)
+
+    def values(self):
+        return [spin.value() for spin in self.spins]
+
+    def persist(self):
+        window = self.window_ui
+        port = window.port_box.currentData()
+        if QMessageBox.question(self, "User Flash", "Replace physical delays on %s?" % port,
+                                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                                QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
+            return
+        try:
+            QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+            link = (window.link_factory or pc.open_port)(port)
+            try:
+                info = pc.save_delay(link, self.flash, self.values())
+            finally:
+                link.close()
+        except Exception as error:
+            QMessageBox.warning(self, "User Flash", str(error))
+            return
+        finally:
+            QApplication.restoreOverrideCursor()
+        window.port_info[port] = info
+        self.flash = info["flash"]
+        if self.routing is not None:
+            self.routing.flash = info["flash"]
+            self.routing.cal_mode.setCurrentIndex(0)
+        else:
+            window.calibration = None
+        self.override.setChecked(False)
+        self.accept()
+
+    def accept(self):
+        self.result_delay = self.values() if self.override.isChecked() else None
+        if self.routing is not None:
+            self.routing.delay = self.result_delay
+        else:
+            self.window_ui.delay = self.result_delay
+            self.window_ui.update_input_controls()
+        super().accept()
+
+
+class ShortcutsDialog(QDialog):
+    """Reference sheet of keyboard and mouse shortcuts, adapted to the host OS."""
+
+    SECTIONS = (
+        ("File", (
+            ("Open Capture", "Ctrl+O"),
+            ("Save Capture As", "Ctrl+S"),
+            ("Export Playing Channels as WAV", "Ctrl+Shift+E"),
+            ("Quit", "Ctrl+Q"),
+        )),
+        ("Capture & Device", (
+            ("Start / Stop Capture", "R"),
+            ("Play / Stop Playback", "Space"),
+            ("Gain & Mute", "Ctrl+G"),
+            ("DC Blocker, Routing & Calibration", "Ctrl+Shift+R"),
+            ("Refresh Capturers", "F5"),
+            ("Device Info", "Ctrl+I"),
+        )),
+        ("Navigation & View", (
+            ("Zoom In", "Ctrl+1, Ctrl+=, Wheel"),
+            ("Zoom Out", "Ctrl+3, Ctrl+-, Wheel"),
+            ("Fit to Window", "Ctrl+F"),
+            ("Zoom to A-B Selection", "Ctrl+E"),
+            ("Pan Left / Right", "Left / Right, Shift+Wheel, Middle-drag"),
+            ("Fit Channels to Window", "Ctrl+Shift+F"),
+            ("Taller / Shorter Channels", "Ctrl+Up / Ctrl+Down"),
+            ("Measure Panel", "Ctrl+Shift+M"),
+            ("Spectrum Panel", "Ctrl+Shift+S"),
+        )),
+        ("Selection & Cursors", (
+            ("Select All", "Ctrl+A"),
+            ("Clear Selection", "Esc"),
+            ("Choose All Channels to Play", "Ctrl+Shift+A"),
+            ("Cursor to Start / End", "Home / End"),
+            ("Place Cursor A / Select A-B", "Click / Drag"),
+            ("Move Nearer Cursor", "Shift+Click"),
+            ("Choose Channels to Play", "Click name (Ctrl+Click toggle, Shift+Click range)"),
+        )),
+    )
+
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.setWindowTitle("Keyboard Shortcuts")
+        self.setMinimumWidth(520)
+        layout = QVBoxLayout(self)
+        rows = sum(1 + len(items) for _, items in self.SECTIONS)
+        table = self.table = QTableWidget(rows, 2)
+        table.setHorizontalHeaderLabels(["Action", "Shortcut"])
+        table.verticalHeader().hide()
+        table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        table.setSelectionMode(QAbstractItemView.SelectionMode.NoSelection)
+        table.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        table.setShowGrid(False)
+        table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
+        bold = QFont(table.font())
+        bold.setBold(True)
+        row = 0
+        for heading, items in self.SECTIONS:
+            head_item = QTableWidgetItem(heading.upper())
+            head_item.setFont(bold)
+            table.setItem(row, 0, head_item)
+            table.setItem(row, 1, QTableWidgetItem(""))
+            row += 1
+            for label, keys in items:
+                table.setItem(row, 0, QTableWidgetItem("  " + label))
+                key_item = QTableWidgetItem(mod_shortcut(keys))
+                key_item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+                table.setItem(row, 1, key_item)
+                row += 1
+        table.resizeRowsToContents()
+        table.setMinimumHeight(min(520, table.horizontalHeader().height() +
+                                   sum(table.rowHeight(r) for r in range(rows)) + 8))
+        layout.addWidget(table)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
+        buttons.rejected.connect(self.accept)
+        layout.addWidget(buttons)
+
+
+class RoutingDialog(QDialog):
+    """A source change exchanges slots, keeping the map a permutation."""
+
+    def __init__(self, window, count, dc_block, channel_map, info, exclude):
+        super().__init__(window)
+        self.setWindowTitle("DC blocker, channel map and calibration")
+        layout = QVBoxLayout(self)
+        row = QHBoxLayout()
+        row.addWidget(QLabel("DC blocker"))
+        self.dc_box = QComboBox()
+        for hz in pc.DC_HZ:
+            self.dc_box.addItem(dc_label(hz), hz)
+        self.dc_box.setCurrentIndex(pc.DC_HZ.index(dc_block))
+        row.addWidget(self.dc_box)
+        row.addStretch()
+        reset = QPushButton("Reset map")
+        reset.setAutoDefault(False)
+        reset.clicked.connect(self.reset_map)
+        row.addWidget(reset)
+        layout.addLayout(row)
+        status = QLabel("Disconnected: " + pc.disconnected_text(info))
+        status.setWordWrap(True)
+        status.setToolTip("Physical inputs with extreme PDM density for three windows")
+        layout.addWidget(status)
+        self.exclude_box = QCheckBox("Exclude disconnected mics")
+        self.exclude_box.setChecked(exclude)
+        self.exclude_box.setToolTip("Scan again before recording and skip affected output slots")
+        layout.addWidget(self.exclude_box)
+        settings = QGridLayout()
+        self.flash = info.get("flash", {})
+        self.delay = window.delay if window.delay and len(window.delay) == count else None
+        self.delay_button = QPushButton("Mic delays...")
+        self.delay_button.setAutoDefault(False)
+        self.delay_button.setEnabled(len(self.flash.get("delay", [])) == count)
+        self.delay_button.clicked.connect(self.open_delay)
+        row.insertWidget(3, self.delay_button)
+        self.cal_mode = QComboBox()
+        self.cal_mode.addItems(["Auto (User Flash)", "SD profile", "Off"])
+        self.cal_mode.setCurrentIndex(2 if window.calibration == "off" else 1 if window.calibration else 0)
+        self.flash_button = QPushButton("User Flash...")
+        self.flash_button.setAutoDefault(False)
+        self.flash_button.clicked.connect(self.open_flash)
+        settings.addWidget(QLabel("Calibration"), 0, 0)
+        settings.addWidget(self.cal_mode, 0, 1)
+        settings.addWidget(self.flash_button, 0, 2)
+        self.cal_edit = QLineEdit(window.calibration if self.cal_mode.currentIndex() == 1 else "")
+        self.cal_edit.setEnabled(self.cal_mode.currentIndex() == 1)
+        self.cal_mode.currentIndexChanged.connect(lambda i: self.cal_edit.setEnabled(i == 1))
+        self.cal_edit.setPlaceholderText("Installed SD calibration ID")
+        self.cal_edit.setClearButtonEnabled(True)
+        self.cal_edit.setToolTip("Installed board serial and CRC32 from pdm_calibrate.py")
+        self.invert_edit = QLineEdit(hex(window.polarity))
+        self.invert_edit.setToolTip("Physical mic mask, XOR with the installed polarity mask")
+        for i, (label, edit) in enumerate((("Calibration ID", self.cal_edit),
+                                           ("Invert mask", self.invert_edit))):
+            settings.addWidget(QLabel(label), i + 1, 0)
+            settings.addWidget(edit, i + 1, 1, 1, 2)
+        layout.addLayout(settings)
+
+        processing = QHBoxLayout()
+        self.fir_box = QComboBox()
+        self.fir_box.addItems(list(FIR_NAMES))
+        self.fir_box.setCurrentIndex(window.fir)
+        self.agc_box = QComboBox()
+        for db in pc.AGC_TARGETS:
+            self.agc_box.addItem("-%d dBFS" % db if db else "Off", db)
+        self.agc_box.setCurrentIndex(pc.AGC_TARGETS.index(window.agc))
+        self.spike_box = QSpinBox()
+        self.spike_box.setRange(0, 32768)
+        self.spike_box.setSpecialValueText("Off")
+        self.spike_box.setValue(1024 if window.spike is None else window.spike)
+        self.spike_box.setToolTip("Minimum step on both sides of an extremum, in S16 units")
+        for text, control in (("FIR", self.fir_box), ("AGC", self.agc_box), ("Spike", self.spike_box)):
+            processing.addWidget(QLabel(text))
+            processing.addWidget(control)
+        layout.addLayout(processing)
+        hardware = QHBoxLayout()
+        caps = info.get("audio_caps", 0)
+        self.limit_box = QSpinBox()
+        self.limit_box.setRange(0, 32767)
+        self.limit_box.setSpecialValueText("Off")
+        self.limit_box.setValue(window.limit)
+        self.limit_box.setToolTip("Linked peak ceiling in S16 units before host AGC")
+        self.limit_box.setEnabled(bool(caps & 0x4000 or window.limit))
+        hardware.addWidget(QLabel("Limiter"))
+        hardware.addWidget(self.limit_box)
+        self.phase_boxes = []
+        for edge, shift in (("L / even", 0), ("R / odd", 4)):
+            box = QSpinBox()
+            box.setRange(5, 9)
+            box.setValue(((window.phase or 0x88) >> shift) & 15)
+            box.setToolTip("PDM sampling offset in 48 MHz ticks (20.83 ns), default 8")
+            box.setEnabled(bool(caps & 0x8000 or window.phase))
+            hardware.addWidget(QLabel("RX " + edge))
+            hardware.addWidget(box)
+            self.phase_boxes.append(box)
+        layout.addLayout(hardware)
+
+        self.mapping = list(range(count))
+        if len(channel_map) <= count:
+            self.mapping[:len(channel_map)] = channel_map
+        grid = QGridLayout()
+        grid.setHorizontalSpacing(8)
+        self.boxes = []
+        for slot, source in enumerate(self.mapping):
+            col = (slot // 8) * 3
+            if slot % 8 == 0:
+                grid.addWidget(QLabel("Slot"), 0, col)
+                grid.addWidget(QLabel("Physical mic"), 0, col + 1)
+                if col:
+                    grid.setColumnMinimumWidth(col - 1, 8)
+            label = QLabel(str(slot))
+            label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            box = QComboBox()
+            box.setAccessibleName("Source for slot %d" % slot)
+            box.setToolTip("Selecting another mic exchanges the two slots")
+            for mic in range(count):
+                warning = " !" if info.get("disconnected", 0) >> mic & 1 else ""
+                box.addItem("%d   Lane %d %s%s" % (mic, mic // 2, "R" if mic % 2 else "L", warning))
+            box.setCurrentIndex(source)
+            box.currentIndexChanged.connect(lambda mic, s=slot: self.swap(s, mic))
+            self.boxes.append(box)
+            grid.addWidget(label, slot % 8 + 1, col)
+            grid.addWidget(box, slot % 8 + 1, col + 1)
+        layout.addLayout(grid)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok |
+                                   QDialogButtonBox.StandardButton.Cancel)
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+    def open_delay(self):
+        dialog = DelayDialog(self)
+        dialog.exec()
+        dialog.deleteLater()
+
+    def open_flash(self):
+        dialog = FlashDialog(self)
+        dialog.exec()
+        dialog.deleteLater()
+
+    def accept(self):
+        try:
+            mode = self.cal_mode.currentIndex()
+            self.calibration = None if mode == 0 else "off" if mode == 2 else (
+                pc.validate_calibration_id(self.cal_edit.text().strip()))
+            self.polarity = int(self.invert_edit.text().strip() or "0", 0)
+            if not 0 <= self.polarity < (1 << len(self.mapping)):
+                raise ValueError("Inversion mask exceeds the physical mic count")
+        except ValueError as error:
+            QMessageBox.warning(self, "Calibration", str(error))
+            return
+        super().accept()
+
+    def swap(self, slot, mic):
+        other = self.mapping.index(mic)
+        if slot != other:
+            self.mapping[slot], self.mapping[other] = mic, self.mapping[slot]
+            self.boxes[other].setCurrentIndex(self.mapping[other])
+
+    def reset_map(self):
+        for slot, box in enumerate(self.boxes):
+            box.setCurrentIndex(slot)
+
+    def channel_map(self):
+        # Do not send an identity tail: before the first info reply the
+        # dialog has 32 slots even when the board turns out to have 16.
+        end = len(self.mapping)
+        while end and self.mapping[end - 1] == end - 1:
+            end -= 1
+        return self.mapping[:end]
 
 
 class MainWindow(QMainWindow):
@@ -1465,6 +2321,19 @@ class MainWindow(QMainWindow):
         # list), set with the Gain dialog; kept for the session.
         self.gains = []
         self.gain_editor = None    # The open Gain dialog.
+        self.pending_gain = None
+        self.gain_id = 0
+        self.dc_block = 0
+        self.channel_map = []
+        self.exclude_disconnected = False
+        self.polarity, self.calibration = 0, None
+        self.delay = None
+        self.fir, self.spike, self.agc = 0, None, 0
+        self.mute = self.limit = self.phase = 0
+        self.routing_editor = None
+        self.delay_editor = None
+        self.flash_editor = None
+        self.shortcuts_dialog = None
         self.status_seen = None    # The last 'S' status shown.
         self.view = ViewState()
         self.chosen = set()        # Channels picked for playback by clicking their names.
@@ -1498,13 +2367,25 @@ class MainWindow(QMainWindow):
         self.build_actions()
         self.build_toolbar()
         self.build_measure_dock()
+        self.spectrum_dock = SpectrumDock(self)
+        self.setCorner(Qt.Corner.BottomRightCorner, Qt.DockWidgetArea.RightDockWidgetArea)
+        self.addDockWidget(Qt.DockWidgetArea.BottomDockWidgetArea, self.spectrum_dock)
+        self.spectrum_dock.hide()
+        self.spectrum_act = self.spectrum_dock.toggleViewAction()
+        self.spectrum_act.setText("&Spectrum Panel")
+        self.spectrum_act.setIconText("Spectrum")
+        self.spectrum_act.setShortcut(QKeySequence("Ctrl+Shift+S"))
+        self.spectrum_act.setToolTip(f"Live spectrum, waterfall, phase and coherence ({MOD_KEY}+Shift+S)")
+        self.addAction(self.spectrum_act)
+        self.toolbar.insertAction(self.info_act, self.spectrum_act)
+        self.panels_menu.addAction(self.spectrum_act)
         self.build_status_bar()
         self.timer = QTimer(self)
         self.timer.setInterval(40)
         self.timer.timeout.connect(self.tick)
         self.apply_theme(True)
         self.update_bandwidth()
-        self.update_gain_control()
+        self.update_input_controls()
         self.canvas.resize_for_tracks()
         self.view_changed()
 
@@ -1523,75 +2404,170 @@ class MainWindow(QMainWindow):
 
     def build_actions(self):
         menu = self.menuBar()
-        file_menu = menu.addMenu("&File")
-        file_menu.addAction(self.action("&Open Capture...", self.open_dialog, QKeySequence.StandardKey.Open))
+
+        # File
+        file_menu = self.file_menu = menu.addMenu("&File")
+        self.open_act = self.action("&Open Capture...", self.open_dialog, QKeySequence.StandardKey.Open)
+        file_menu.addAction(self.open_act)
+        self.recent_menu = file_menu.addMenu("Open &Recent")
+        self.clear_recent_act = None
+        self.rebuild_recent_menu()
         self.save_act = self.action("&Save Capture As...", self.save_as, QKeySequence.StandardKey.Save)
         file_menu.addAction(self.save_act)
         self.folder_act = self.action("Recordings &Folder...", self.choose_save_folder)
         file_menu.addAction(self.folder_act)
         self.show_save_folder()
         file_menu.addSeparator()
-        self.export_act = self.action("&Export Playing Channels as WAV...",
+        export_menu = self.export_menu = file_menu.addMenu("&Export")
+        self.export_act = self.action("&Playing Channels as WAV...",
                                       lambda: self.export(False), "Ctrl+Shift+E")
-        self.export_each_act = self.action("Export &Each Channel as WAV...", lambda: self.export(True))
-        file_menu.addAction(self.export_act)
-        file_menu.addAction(self.export_each_act)
+        self.export_each_act = self.action("&Each Channel as WAV...", lambda: self.export(True))
+        self.export_mix_act = self.action("Playback &Mix as WAV...", self.export_mix)
+        export_menu.addAction(self.export_act)
+        export_menu.addAction(self.export_each_act)
+        export_menu.addAction(self.export_mix_act)
         file_menu.addSeparator()
-        file_menu.addAction(self.action("&Quit", self.close, QKeySequence.StandardKey.Quit))
+        self.quit_act = self.action("&Quit", self.close, QKeySequence.StandardKey.Quit)
+        file_menu.addAction(self.quit_act)
 
-        capture = menu.addMenu("&Capture")
+        # Edit
+        edit_menu = self.edit_menu = menu.addMenu("&Edit")
+        self.select_all_act = self.action("Select &All", self.select_all, QKeySequence.StandardKey.SelectAll)
+        self.clear_sel_act = self.action("C&lear Selection", self.clear_selection, "Esc")
+        self.choose_all_act = self.action("Choose All &Channels to Play", self.choose_all_tracks,
+                                          "Ctrl+Shift+A")
+        self.cursor_start_act = self.action("Cursor to &Start", lambda: self.cursor_to(0), "Home")
+        self.cursor_end_act = self.action("Cursor to &End", lambda: self.cursor_to(None), "End")
+        edit_menu.addAction(self.select_all_act)
+        edit_menu.addAction(self.clear_sel_act)
+        edit_menu.addSeparator()
+        edit_menu.addAction(self.choose_all_act)
+        edit_menu.addSeparator()
+        edit_menu.addAction(self.cursor_start_act)
+        edit_menu.addAction(self.cursor_end_act)
+
+        # Capture
+        capture = self.capture_menu = menu.addMenu("&Capture")
         self.run_act = self.action("Start", self.toggle_run, "R")
         self.run_act.setToolTip("Start capturing (R); press again to stop")
         self.play_act = self.action("Play", self.toggle_play, "Space")
         self.play_act.setToolTip("Play from A to B, or from A to the end (Space)")
-        self.info_act = self.action("Device Info", self.device_info)
-        self.info_act.setIconText("Info")
-        self.info_act.setToolTip("Read the FPGA's registers through the capturer")
-        self.gain_act = self.action("&Gain...", self.edit_gains)
-        self.normalize_act = QAction("&Normalize Playback", self, checkable=True)
-        self.normalize_act.setChecked(True)
-        self.normalize_act.setToolTip("Scale playback to its peak; off plays at true level "
-                                      "relative to PDM full scale")
-        for act in (self.run_act, self.play_act, self.normalize_act):
-            capture.addAction(act)
+        capture.addAction(self.run_act)
         capture.addSeparator()
-        capture.addAction(self.gain_act)
-        capture.addAction(self.info_act)
+        capture.addAction(self.play_act)
+        modes = self.playback_menu = capture.addMenu("Playback &Mode")
+        self.playback_group = QActionGroup(self)
+        for key, label, tip in PLAYBACK_MODES:
+            action = modes.addAction(label)
+            action.setCheckable(True)
+            action.setData(key)
+            action.setToolTip(tip)
+            self.playback_group.addAction(action)
 
+        # Device
+        device_menu = self.device_menu = menu.addMenu("&Device")
+        self.gain_act = self.action("&Gain && Mute...", self.edit_gains, "Ctrl+G")
+        self.routing_act = self.action("&DC Blocker, Routing && Calibration...", self.edit_routing,
+                                       "Ctrl+Shift+R")
+        self.delay_act = self.action("Physical Mic &Delays...", self.edit_delays)
+        self.flash_act = self.action("User &Flash Calibration...", self.edit_flash)
+        self.refresh_act = self.action("&Refresh Capturers", self.refresh_ports, "F5")
+        self.refresh_act.setToolTip("Look for capturers again (F5)")
+        self.info_act = self.action("Device &Info...", self.device_info, "Ctrl+I")
+        self.info_act.setIconText("Info")
+        self.info_act.setToolTip(f"Read the FPGA's registers through the capturer ({MOD_KEY}+I)")
+        device_menu.addAction(self.gain_act)
+        device_menu.addAction(self.routing_act)
+        device_menu.addAction(self.delay_act)
+        device_menu.addAction(self.flash_act)
+        device_menu.addSeparator()
+        device_menu.addAction(self.refresh_act)
+        device_menu.addAction(self.info_act)
+
+        # View
         view = self.view_menu = menu.addMenu("&View")
         self.zoom_in_act = self.action("Zoom &In", lambda: self.zoom(0.5), ["Ctrl+1", "Ctrl+="])
         self.zoom_out_act = self.action("Zoom &Out", lambda: self.zoom(2.0), ["Ctrl+3", "Ctrl+-"])
         self.fit_view_act = self.action("&Fit to Window", self.fit, "Ctrl+F")
         self.zoom_sel_act = self.action("Zoom to &A-B", self.zoom_to_selection, "Ctrl+E")
         for act, short, tip in (
-                (self.zoom_in_act, "Zoom In", "Zoom in (Cmd-1, Cmd-=, or the wheel)"),
-                (self.zoom_out_act, "Zoom Out", "Zoom out (Cmd-3, Cmd--)"),
-                (self.fit_view_act, "Fit", "Show the whole capture (Cmd-F)"),
-                (self.zoom_sel_act, "Zoom A-B", "Zoom to the span between cursors A and B (Cmd-E)")):
+                (self.zoom_in_act, "Zoom In", f"Zoom in ({MOD_KEY}+1, {MOD_KEY}+=, or the wheel)"),
+                (self.zoom_out_act, "Zoom Out", f"Zoom out ({MOD_KEY}+3, {MOD_KEY}+-)"),
+                (self.fit_view_act, "Fit", f"Show the whole capture ({MOD_KEY}+F)"),
+                (self.zoom_sel_act, "Zoom A-B", f"Zoom to the span between cursors A and B ({MOD_KEY}+E)")):
             act.setIconText(short)
             act.setToolTip(tip)
             view.addAction(act)
-        view.addAction(self.action("Pan Left", lambda: self.scroll_by(-self.plot_width() / 8), "Left"))
-        view.addAction(self.action("Pan Right", lambda: self.scroll_by(self.plot_width() / 8), "Right"))
+        self.pan_left_act = self.action("Pan &Left", lambda: self.scroll_by(-self.plot_width() / 8), "Left")
+        self.pan_right_act = self.action("Pan &Right", lambda: self.scroll_by(self.plot_width() / 8), "Right")
+        view.addAction(self.pan_left_act)
+        view.addAction(self.pan_right_act)
         view.addSeparator()
-        view.addAction(self.action("Select &All", self.select_all, QKeySequence.StandardKey.SelectAll))
-        view.addAction(self.action("Clear Selection", self.clear_selection, "Esc"))
-        view.addAction(self.action("Choose All Channels to Play", self.choose_all_tracks,
-                                   "Ctrl+Shift+A"))
-        view.addAction(self.action("Cursor to Start", lambda: self.cursor_to(0), "Home"))
-        view.addAction(self.action("Cursor to End", lambda: self.cursor_to(None), "End"))
+        scale_menu = self.scale_menu = view.addMenu("&Vertical Scale")
+        self.scale_group = QActionGroup(self)
+        for mode, text in (("shared", "Shared Auto"), ("each", "Fit Each Channel"),
+                           ("full", "PDM Full Scale")):
+            action = QAction(text, self.scale_group, checkable=True)
+            action.setData(mode)
+            action.setChecked(self.view.vertical_scale == mode)
+            scale_menu.addAction(action)
+        self.scale_group.triggered.connect(self.set_vertical_scale)
+        self.fit_tracks_act = self.action("Fit &Channels to Window", self.fit_tracks, "Ctrl+Shift+F")
+        self.taller_act = self.action("&Taller Channels", lambda: self.track_height(1.25), "Ctrl+Up")
+        self.shorter_act = self.action("&Shorter Channels", lambda: self.track_height(0.8), "Ctrl+Down")
+        view.addAction(self.fit_tracks_act)
+        view.addAction(self.taller_act)
+        view.addAction(self.shorter_act)
         view.addSeparator()
-        self.fit_act = self.action("Fit Each Channel &Vertically", self.toggle_fit, checkable=True)
-        self.fit_act.setChecked(True)
-        view.addAction(self.fit_act)
-        view.addAction(self.action("Fit Channels to Window", self.fit_tracks, "Ctrl+Shift+F"))
-        view.addAction(self.action("Taller Channels", lambda: self.track_height(1.25), "Ctrl+Up"))
-        view.addAction(self.action("Shorter Channels", lambda: self.track_height(0.8), "Ctrl+Down"))
+        self.panels_menu = view.addMenu("&Panels")
         view.addSeparator()
         self.theme_act = self.action("&Dark Theme", lambda: self.apply_theme(self.theme_act.isChecked()),
                                      checkable=True)
         self.theme_act.setChecked(True)
         view.addAction(self.theme_act)
+
+        # Help
+        help_menu = self.help_menu = menu.addMenu("&Help")
+        self.shortcuts_act = self.action("&Keyboard Shortcuts...", self.show_shortcuts, "F1")
+        self.about_act = self.action("&About PDM Capture...", self.show_about)
+        help_menu.addAction(self.shortcuts_act)
+        help_menu.addSeparator()
+        help_menu.addAction(self.about_act)
+
+    def make_pill_button(self, min_width, slot):
+        btn = QToolButton()
+        btn.setObjectName("pill_button")
+        btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        btn.setPopupMode(QToolButton.ToolButtonPopupMode.MenuButtonPopup)
+        btn.setIconSize(QSize(14, 14))
+        btn.setProperty("state", "default")
+        btn.setMinimumWidth(min_width)
+        btn.setSizePolicy(QSizePolicy.Policy.Minimum, QSizePolicy.Policy.Fixed)
+        btn.clicked.connect(slot)
+        return btn
+
+    @staticmethod
+    def set_pill_state(button, state):
+        if button.property("state") != state:
+            button.setProperty("state", state)
+            button.style().unpolish(button)
+            button.style().polish(button)
+            button.update()
+
+    def pill_icon_color(self, state):
+        c = self.palette_colors
+        return {
+            "active": c["accent"],
+            "warning": c["warning"],
+            "live": c["good"],
+            "error": c["critical"],
+        }.get(state, c["text"])
+
+    def refresh_pill_icons(self):
+        self.routing_button.setIcon(make_icon(
+            "routing", self.pill_icon_color(self.routing_button.property("state"))))
+        self.gain_button.setIcon(make_icon(
+            "gain", self.pill_icon_color(self.gain_button.property("state"))))
 
     def build_toolbar(self):
         bar = self.toolbar = QToolBar("Capture")
@@ -1604,15 +2580,17 @@ class MainWindow(QMainWindow):
         bar.addSeparator()
 
         self.port_box = QComboBox()
-        self.port_box.setMinimumWidth(150)
+        self.port_box.setMinimumWidth(124)
         self.port_box.setToolTip("Capturer USB port: a K230 running pdm_array_usb.elf")
         self.refresh_button = QToolButton()
-        self.refresh_button.setToolTip("Look for capturers again")
+        self.refresh_button.setObjectName("icon_btn")
+        self.refresh_button.setIconSize(QSize(14, 14))
+        self.refresh_button.setToolTip("Look for capturers again (F5)")
         self.refresh_button.clicked.connect(self.refresh_ports)
         device = QWidget()
         row = QHBoxLayout(device)
         row.setContentsMargins(0, 0, 0, 0)
-        row.setSpacing(2)
+        row.setSpacing(3)
         row.addWidget(self.port_box)
         row.addWidget(self.refresh_button)
         self.mode_box = QComboBox()
@@ -1626,12 +2604,17 @@ class MainWindow(QMainWindow):
             self.format_box.addItem(FORMAT_SHORT[code], code)
             self.format_box.setItemData(self.format_box.count() - 1, pc.FORMAT_NAMES[code],
                                         Qt.ItemDataRole.ToolTipRole)
-        self.mics_edit = QLineEdit("0-7")
+        self.mics_edit = SlotsEdit("0-15")
         self.mics_edit.setFixedWidth(72)
-        self.mics_edit.setToolTip("Mics to record, e.g. 0-7, 0,2,5 or all")
-        self.gain_button = QPushButton()
-        self.gain_button.setMinimumWidth(72)
-        self.gain_button.clicked.connect(self.edit_gains)
+        self.mics_edit.setToolTip("Output slots to record after mapping, e.g. 0-7, 0,2,5 or all")
+        self.routing_button = self.make_pill_button(96, self.edit_routing)
+        self.routing_quick_menu = QMenu(self)
+        self.routing_quick_menu.aboutToShow.connect(self.populate_routing_quick_menu)
+        self.routing_button.setMenu(self.routing_quick_menu)
+        self.gain_button = self.make_pill_button(74, self.edit_gains)
+        self.gain_quick_menu = QMenu(self)
+        self.gain_quick_menu.aboutToShow.connect(self.populate_gain_quick_menu)
+        self.gain_button.setMenu(self.gain_quick_menu)
         self.duration_box = QComboBox()
         for seconds, label in DURATIONS:
             self.duration_box.addItem(label, seconds)
@@ -1640,14 +2623,15 @@ class MainWindow(QMainWindow):
         self.load_meter = LoadMeter(self)
         for caption, widget in (("Capturer", device), ("Mode", self.mode_box),
                                 ("Sample rate", self.rate_box), ("Format", self.format_box),
-                                ("Mics", self.mics_edit), ("Gain", self.gain_button),
+                                ("Slots", self.mics_edit), ("DSP / Route", self.routing_button),
+                                ("Gain", self.gain_button),
                                 ("Length", self.duration_box), ("Load", self.load_meter)):
             bar.addWidget(field(caption, widget))
         for box in (self.mode_box, self.rate_box, self.format_box):
             box.currentIndexChanged.connect(self.update_bandwidth)
         self.mics_edit.textChanged.connect(self.update_bandwidth)
         self.port_box.currentIndexChanged.connect(self.update_bandwidth)
-        self.port_box.currentIndexChanged.connect(self.update_gain_control)
+        self.port_box.currentIndexChanged.connect(self.update_input_controls)
         bar.addSeparator()
         bar.addAction(self.play_act)
         bar.addAction(self.info_act)
@@ -1699,14 +2683,33 @@ class MainWindow(QMainWindow):
         self.play_info = QLabel()
         self.play_info.setWordWrap(True)
         layout.addWidget(self.play_info)
-        self.normalize_box = QCheckBox("Normalize to peak")
-        self.normalize_box.setChecked(self.normalize_act.isChecked())
-        self.normalize_box.toggled.connect(self.normalize_act.setChecked)
-        self.normalize_act.toggled.connect(self.normalize_box.setChecked)
-        layout.addWidget(self.normalize_box)
+        self.playback_mode = QComboBox()
+        self.playback_mode.setAccessibleName("Playback mode")
+        for key, label, tip in PLAYBACK_MODES:
+            self.playback_mode.addItem(label, key)
+            self.playback_mode.setItemData(self.playback_mode.count() - 1, tip, Qt.ItemDataRole.ToolTipRole)
+        self.playback_gains = {"raw": 0, "monitor": 23}
+        self.playback_gain = QDoubleSpinBox()
+        self.playback_gain.setDecimals(0)
+        self.playback_gain.setRange(-24, 48)
+        self.playback_gain.setSingleStep(6)
+        self.playback_gain.setSuffix(" dB")
+        self.playback_gain.setAccessibleName("Fixed playback gain")
+        self.playback_gain.setToolTip("Fixed gain for playback and mix export only")
+        self.playback_gain.valueChanged.connect(self.set_playback_gain)
+        self.playback_group.triggered.connect(
+            lambda act: self.playback_mode.setCurrentIndex(self.playback_mode.findData(act.data())))
+        self.playback_mode.currentIndexChanged.connect(self.update_playback_mode)
+        self.update_playback_mode()
+        playback = QHBoxLayout()
+        playback.addWidget(self.playback_mode, 1)
+        playback.addWidget(self.playback_gain)
+        layout.addLayout(playback)
         section("Capture")
-        self.capture_fields = grid(["Mode", "Rate", "Format", "Mics", "Frames", "Length",
-                                    "Missing", "Errors", "FIFO peak", "Overrun", "USB"])
+        self.capture_fields = grid(["Mode", "Rate", "Format", "Mics", "Disconnected", "DC blocker",
+                                    "Map", "Calibration", "Invert", "Frames", "Length", "Missing",
+                                    "RX R/L", "Limiter", "Mute mask", "Epoch ticks", "Apply frame",
+                                    "Errors", "Clipped mics", "FPGA drops", "FIFO peak", "Overrun", "USB"])
         self.capture_fields["USB"].setToolTip(
             "What the K230's USB link carried, as it measures it: the stream "
             "rate and the share of time spent writing, or the RAM upload rate")
@@ -1714,8 +2717,9 @@ class MainWindow(QMainWindow):
         self.levels_note = QLabel()
         self.levels_note.setObjectName("caption")
         layout.addWidget(self.levels_note)
-        table = self.level_table = QTableWidget(0, 4)
-        table.setHorizontalHeaderLabels(["Mic", "Peak dBFS", "RMS dBFS", "DC"])
+        table = self.level_table = QTableWidget(0, 5)
+        table.setHorizontalHeaderLabels(["Mic", "Peak dBFS", "RMS dBFS", "DC", "Spikes"])
+        table.horizontalHeaderItem(4).setToolTip("Cumulative FPGA count before linked AGC; 65535 saturates")
         table.horizontalHeaderItem(2).setToolTip("RMS of the AC part: the DC offset is removed")
         table.horizontalHeaderItem(3).setToolTip("Mean, as a percentage of PDM full scale")
         table.verticalHeader().setVisible(False)
@@ -1733,11 +2737,11 @@ class MainWindow(QMainWindow):
         self.measure_act.setText("&Measure Panel")
         self.measure_act.setIconText("Measure")
         self.measure_act.setShortcut(QKeySequence("Ctrl+Shift+M"))
-        self.measure_act.setToolTip("Show or hide the Measure panel (Cmd-Shift-M)")
+        self.measure_act.setToolTip(f"Show or hide the Measure panel ({MOD_KEY}+Shift+M)")
+        self.addAction(self.measure_act)
         self.toolbar.addSeparator()
         self.toolbar.addAction(self.measure_act)
-        self.view_menu.addSeparator()
-        self.view_menu.addAction(self.measure_act)
+        self.panels_menu.addAction(self.measure_act)
 
     def build_status_bar(self):
         self.state_label = QLabel()
@@ -1761,6 +2765,7 @@ class MainWindow(QMainWindow):
             app.setStyle("Fusion")
         app.setPalette(make_palette(c))
         self.setStyleSheet(stylesheet(c))
+        self.spectrum_dock.apply_theme()
         self.refresh_icons()
         self.set_state(*self.state)
         self.levels_key = None
@@ -1777,9 +2782,15 @@ class MainWindow(QMainWindow):
         self.play_act.setIcon(make_icon("stop" if self.player.playing() else "play", ink))
         for act, kind in ((self.info_act, "info"), (self.zoom_in_act, "zoom_in"),
                           (self.zoom_out_act, "zoom_out"), (self.fit_view_act, "fit"),
-                          (self.zoom_sel_act, "zoom_sel"), (self.measure_act, "measure")):
+                          (self.zoom_sel_act, "zoom_sel"), (self.measure_act, "measure"),
+                          (self.spectrum_act, "spectrum"), (self.open_act, "open"),
+                          (self.save_act, "save"), (self.export_act, "export"),
+                          (self.gain_act, "gain"), (self.routing_act, "routing"),
+                          (self.delay_act, "delay"), (self.flash_act, "flash"),
+                          (self.refresh_act, "refresh"), (self.shortcuts_act, "shortcuts")):
             act.setIcon(make_icon(kind, ink))
         self.refresh_button.setIcon(make_icon("refresh", ink))
+        self.refresh_pill_icons()
 
     def refresh_ports(self):
         current = self.port_box.currentData()
@@ -1810,39 +2821,463 @@ class MainWindow(QMainWindow):
 
     def mic_count(self):
         """Mics of the chosen capturer's FPGA, from its last 'info' (else 32)."""
+        if self.recorder is not None and self.recorder.info:
+            return self.recorder.info["mics"]
         return (self.port_info.get(self.port_box.currentData()) or {}).get("mics", 32)
 
-    def update_gain_control(self):
-        """Gain is for the next capture: not while one runs, since the FPGA
-        takes gains only while stopped."""
+    def live_gain_header(self):
+        recorder = self.recorder
+        if recorder is None or recorder._stop:
+            return None
+        cap = recorder.capture
+        if cap is None or cap.end is not None or not cap.header or not cap.header.get("live_gain"):
+            return None
+        if cap.header.get("mode") == "ram" and cap.runs:
+            return None
+        return cap.header
+
+    def fit_pill_button(self, button, base_width):
+        text_w = button.fontMetrics().horizontalAdvance(button.text())
+        # Icon (14) + gap (6) + left pad (6) + menu-button (18) + right pad (14)
+        button.setFixedWidth(max(base_width, text_w + 58))
+        button.updateGeometry()
+        if button.parentWidget() is not None:
+            button.parentWidget().updateGeometry()
+
+    def update_input_controls(self):
+        """Only gain can change during capture, if advertised by this session."""
         count = self.mic_count()
-        if self.recorder is not None:
+        live = self.live_gain_header()
+        muted = bin(self.mute & ((1 << count) - 1)).count("1")
+        if live:
+            tip = "Live gain by physical microphone"
+        elif self.recorder is not None:
             tip = "Gain is fixed while a capture runs; change it once it stops"
         else:
             tip = "Gain of each mic for the next capture, applied in the FPGA: %s" % (
                 pc.gain_text(self.gains, range(count)) or "0 dB for every mic")
-        self.gain_button.setText(gain_summary(self.gains, count))
+        if muted:
+            muted_ids = ", ".join(str(i) for i in range(count) if self.mute & (1 << i))
+            tip += "; soft-muted mics: " + muted_ids
+        summary = gain_summary(self.gains, count)
+        self.gain_button.setText(f"{summary} · {muted}M" if muted else summary)
+        self.fit_pill_button(self.gain_button, 74)
+        if live:
+            gain_state = "live"
+        elif muted:
+            gain_state = "warning"
+        elif summary != "0 dB":
+            gain_state = "active"
+        else:
+            gain_state = "default"
+        self.set_pill_state(self.gain_button, gain_state)
         for control in (self.gain_button, self.gain_act):
+            control.setEnabled(self.recorder is None or bool(live))
+            control.setToolTip(tip)
+
+        route = "Custom" if self.channel_map else "1:1"
+        if len(self.channel_map) > count:
+            route = "Invalid"
+        extras = []
+        if self.fir:
+            extras.append("FIR " + FIR_NAMES[self.fir])
+        if self.agc:
+            extras.append("AGC -%d dBFS" % self.agc)
+        if self.limit:
+            extras.append("limiter %d" % self.limit)
+        if self.spike is not None:
+            extras.append("spike %s" % ("off" if self.spike == 0 else str(self.spike)))
+        if self.phase:
+            extras.append("RX phase 0x%02x" % self.phase)
+        if self.exclude_disconnected:
+            extras.append("disconnected mics excluded")
+        if self.calibration:
+            extras.append("calibration " + self.calibration)
+        if self.delay is not None:
+            extras.append("manual mic delays: " + ",".join(map(str, self.delay)))
+        if self.polarity:
+            extras.append("invert mask " + hex(self.polarity))
+        base_label = "%s / %s" % (dc_label(self.dc_block), route)
+        self.routing_button.setText(f"{base_label} · +{len(extras)}" if extras else base_label)
+        self.fit_pill_button(self.routing_button, 96)
+        if route == "Invalid":
+            route_state = "error"
+        elif self.dc_block or self.channel_map or extras:
+            route_state = "active"
+        else:
+            route_state = "default"
+        self.set_pill_state(self.routing_button, route_state)
+        tip = "DSP, DC blocker, channel map and calibration for the next capture"
+        if extras:
+            tip += "; " + "; ".join(extras)
+        for control in (self.routing_button, self.routing_act):
             control.setEnabled(self.recorder is None)
             control.setToolTip(tip)
+        info = self.port_info.get(self.port_box.currentData())
+        delay_supported = info is None or len(info.get("flash", {}).get("delay", [])) == count
+        self.delay_act.setEnabled(self.recorder is None and delay_supported)
+        if self.recorder is not None:
+            delay_tip = "Physical mic delays are fixed while a capture runs"
+        elif not delay_supported:
+            delay_tip = "Physical mic delays are not supported by this FPGA image"
+        elif self.delay is not None:
+            delay_tip = "Manual mic delays: " + ",".join(map(str, self.delay))
+        else:
+            delay_tip = "Inspect or override per-mic physical delays in PDM ticks"
+        self.delay_act.setToolTip(delay_tip)
+        self.flash_act.setEnabled(self.recorder is None)
+        self.flash_act.setToolTip(
+            "User Flash calibration cannot be accessed while capturing"
+            if self.recorder is not None else
+            "Inspect, update, or restore FPGA User Flash calibration")
+        self.refresh_pill_icons()
+
+    def set_dc_block(self, hz):
+        if self.recorder is not None:
+            return
+        self.dc_block = hz
+        self.update_input_controls()
+
+    def set_fir(self, index):
+        if self.recorder is not None:
+            return
+        self.fir = index
+        self.update_input_controls()
+
+    def set_agc(self, target):
+        if self.recorder is not None:
+            return
+        self.agc = target
+        self.update_input_controls()
+
+    def set_calibration_mode(self, mode):
+        if self.recorder is not None:
+            return
+        self.calibration = mode
+        self.update_input_controls()
+
+    def reset_dsp_defaults(self):
+        if self.recorder is not None:
+            return
+        self.dc_block = 0
+        self.channel_map = []
+        self.exclude_disconnected = False
+        self.polarity, self.calibration = 0, None
+        self.delay = None
+        self.fir, self.spike, self.agc = 0, None, 0
+        self.limit = self.phase = 0
+        self.update_input_controls()
+
+    def populate_routing_quick_menu(self):
+        menu = self.routing_quick_menu
+        menu.clear()
+        dc_menu = menu.addMenu("DC Blocker")
+        dc_group = QActionGroup(dc_menu)
+        for hz in pc.DC_HZ:
+            act = dc_menu.addAction(dc_label(hz))
+            act.setCheckable(True)
+            act.setChecked(self.dc_block == hz)
+            act.setData(hz)
+            act.triggered.connect(lambda _checked=False, v=hz: self.set_dc_block(v))
+            dc_group.addAction(act)
+
+        fir_menu = menu.addMenu("FIR Filter")
+        fir_group = QActionGroup(fir_menu)
+        for idx, name in enumerate(FIR_NAMES):
+            act = fir_menu.addAction(name)
+            act.setCheckable(True)
+            act.setChecked(self.fir == idx)
+            act.setData(idx)
+            act.triggered.connect(lambda _checked=False, i=idx: self.set_fir(i))
+            fir_group.addAction(act)
+
+        agc_menu = menu.addMenu("AGC Target")
+        agc_group = QActionGroup(agc_menu)
+        for db in pc.AGC_TARGETS:
+            act = agc_menu.addAction("-%d dBFS" % db if db else "Off")
+            act.setCheckable(True)
+            act.setChecked(self.agc == db)
+            act.setData(db)
+            act.triggered.connect(lambda _checked=False, d=db: self.set_agc(d))
+            agc_group.addAction(act)
+
+        cal_menu = menu.addMenu("Calibration")
+        cal_group = QActionGroup(cal_menu)
+        for label, value in (("Auto (User Flash)", None), ("Off", "off")):
+            act = cal_menu.addAction(label)
+            act.setCheckable(True)
+            act.setChecked(self.calibration == value)
+            act.triggered.connect(lambda _checked=False, v=value: self.set_calibration_mode(v))
+            cal_group.addAction(act)
+        if self.calibration and self.calibration != "off":
+            sd_act = cal_menu.addAction("SD: " + self.calibration)
+            sd_act.setCheckable(True)
+            sd_act.setChecked(True)
+            cal_group.addAction(sd_act)
+
+        menu.addSeparator()
+        menu.addAction(self.delay_act)
+        menu.addAction(self.flash_act)
+        menu.addSeparator()
+        reset_act = menu.addAction("Reset DSP && Route Defaults")
+        has_overrides = any((self.dc_block, self.channel_map, self.exclude_disconnected,
+                             self.polarity, self.calibration is not None, self.delay is not None,
+                             self.fir, self.spike is not None, self.agc, self.limit, self.phase))
+        reset_act.setEnabled(has_overrides)
+        reset_act.triggered.connect(self.reset_dsp_defaults)
+        menu.addAction(self.routing_act)
+
+    def apply_gain_preset(self, gain_q):
+        if self.recorder is not None:
+            return
+        if gain_q == pc.GAIN_UNITY:
+            self.set_gains([])
+        else:
+            self.set_gains([gain_q] * self.mic_count())
+
+    def unmute_all(self):
+        if self.recorder is not None:
+            return
+        self.mute = 0
+        self.update_input_controls()
+
+    def reset_gain_defaults(self):
+        if self.recorder is not None:
+            return
+        self.mute = 0
+        self.set_gains([])
+
+    def populate_gain_quick_menu(self):
+        menu = self.gain_quick_menu
+        menu.clear()
+        live = self.live_gain_header()
+        if live:
+            header = menu.addAction("Live Gain Active")
+            header.setEnabled(False)
+            menu.addSeparator()
+            open_act = menu.addAction("Open Live Gain && Mute...")
+            open_act.triggered.connect(self.edit_gains)
+            return
+        count = self.mic_count()
+        current = set((list(self.gains) + [pc.GAIN_UNITY] * count)[:count])
+        uniform = current.pop() if len(current) == 1 else None
+        preset_group = QActionGroup(menu)
+        for label, gain_q in GAIN_PRESETS:
+            act = menu.addAction(label)
+            act.setCheckable(True)
+            act.setChecked(uniform == gain_q)
+            act.setData(gain_q)
+            act.triggered.connect(lambda _checked=False, q=gain_q: self.apply_gain_preset(q))
+            preset_group.addAction(act)
+        menu.addSeparator()
+        if self.mute & ((1 << count) - 1):
+            unmute_act = menu.addAction("Unmute All Soft-Mutes")
+            unmute_act.triggered.connect(self.unmute_all)
+        reset_act = menu.addAction("Reset to 0 dB")
+        reset_act.setEnabled(uniform != pc.GAIN_UNITY or bool(self.mute & ((1 << count) - 1)))
+        reset_act.triggered.connect(self.reset_gain_defaults)
+        menu.addSeparator()
+        menu.addAction(self.gain_act)
+
+    def edit_delays(self):
+        if self.recorder is not None:
+            return
+        if self.delay_editor is not None:
+            self.delay_editor.raise_()
+            self.delay_editor.activateWindow()
+            return
+        port = self.port_box.currentData()
+        if port is not None:
+            if not self.query_info():
+                return
+        info = self.port_info.get(port, {})
+        flash = info.get("flash", {})
+        if len(flash.get("delay", [])) != self.mic_count():
+            QMessageBox.information(
+                self, "Physical mic delay",
+                "Physical mic delays are not available for the current capturer.")
+            self.update_input_controls()
+            return
+        dialog = self.delay_editor = DelayDialog(self, flash=flash)
+
+        def closed():
+            self.delay_editor = None
+            dialog.deleteLater()
+
+        dialog.finished.connect(closed)
+        dialog.open()
+
+    def edit_flash(self):
+        if self.recorder is not None:
+            return
+        if self.flash_editor is not None:
+            self.flash_editor.raise_()
+            self.flash_editor.activateWindow()
+            return
+        port = self.port_box.currentData()
+        if port is not None:
+            if not self.query_info():
+                return
+        info = self.port_info.get(port, {})
+        dialog = self.flash_editor = FlashDialog(self, flash=info.get("flash", {}))
+
+        def closed():
+            self.flash_editor = None
+            dialog.deleteLater()
+
+        dialog.finished.connect(closed)
+        dialog.open()
+
+    def show_shortcuts(self):
+        if self.shortcuts_dialog is not None:
+            self.shortcuts_dialog.raise_()
+            self.shortcuts_dialog.activateWindow()
+            return
+        dialog = self.shortcuts_dialog = ShortcutsDialog(self)
+
+        def closed():
+            self.shortcuts_dialog = None
+            dialog.deleteLater()
+
+        dialog.finished.connect(closed)
+        dialog.open()
+
+    def show_about(self):
+        port = self.port_box.currentData()
+        info = self.port_info.get(port)
+        lines = [
+            "PDM Capture",
+            "Multi-channel recorder, waveform viewer, and analyzer for the K230 PDM microphone array.",
+        ]
+        if info:
+            lines.append("")
+            lines.append("Connected capturer: %s (%d mics, protocol v%s)" % (
+                pc.capturer_name(info), info.get("mics", 0), info.get("protocol", "?")))
+        QMessageBox.about(self, "About PDM Capture", "\n".join(lines))
+
+    def edit_routing(self):
+        if not self.routing_button.isEnabled():
+            return
+        port = self.port_box.currentData()
+        if port is not None:
+            if not self.query_info():
+                return
+        info = self.port_info.get(port, {})
+        dialog = self.routing_editor = RoutingDialog(self, self.mic_count(), self.dc_block,
+                                                     self.channel_map, info, self.exclude_disconnected)
+
+        def apply():
+            self.dc_block = dialog.dc_box.currentData()
+            self.channel_map = dialog.channel_map()
+            self.exclude_disconnected = dialog.exclude_box.isChecked()
+            self.polarity, self.calibration = dialog.polarity, dialog.calibration
+            self.delay = dialog.delay
+            self.fir = dialog.fir_box.currentIndex()
+            self.agc = dialog.agc_box.currentData()
+            level = dialog.spike_box.value()
+            self.spike = level if level != 1024 else None
+            self.limit = dialog.limit_box.value()
+            left, right = (box.value() for box in dialog.phase_boxes)
+            phase = (right << 4) | left
+            self.phase = phase if phase != 0x88 else 0
+            self.update_input_controls()
+
+        def closed():
+            self.routing_editor = None
+            dialog.deleteLater()
+
+        dialog.accepted.connect(apply)
+        dialog.finished.connect(closed)
+        dialog.open()
 
     def edit_gains(self):
         """The Gain dialog, for one box per mic of the chosen capturer's FPGA."""
         if not self.gain_button.isEnabled():
             return
-        dialog = self.gain_editor = GainDialog(self, self.gains, self.mic_count())
+        if self.gain_editor is not None:
+            self.gain_editor.raise_()
+            self.gain_editor.activateWindow()
+            return
+        live = self.live_gain_header()
+        if self.recorder is not None and not live:
+            return
+        dialog = self.gain_editor = GainDialog(self, self.gains, self.mic_count(), live)
 
         def closed():
             self.gain_editor = None
             dialog.deleteLater()
 
-        dialog.accepted.connect(lambda: self.set_gains(dialog.gains()))
+        if not live:
+            def apply_gain_dialog():
+                self.mute = dialog.mute_mask()
+                self.set_gains(dialog.gains())
+
+            dialog.accepted.connect(apply_gain_dialog)
+        elif self.pending_gain:
+            dialog.apply_button.setEnabled(False)
+            if dialog.mute_boxes:
+                dialog.mute_button.setEnabled(False)
+            dialog.result.setText("Waiting for FPGA readback")
         dialog.finished.connect(closed)
-        dialog.open()
+        if live:
+            dialog.show()  # Keep Stop available while editing a live capture.
+        else:
+            dialog.open()
+
+    def apply_live_gain(self):
+        self.queue_control(False)
+
+    def apply_live_mute(self):
+        self.queue_control(True)
+
+    def queue_control(self, mute):
+        dialog = self.gain_editor
+        if not self.live_gain_header() or self.pending_gain or dialog is None:
+            return
+        self.gain_id += 1
+        gains = None if mute else dialog.gains()
+        self.pending_gain = (self.gain_id, gains, time.monotonic() + 2)
+        request = ((self.gain_id, dialog.mute_mask()) if mute else
+                   (self.gain_id, gains, dialog.ramp.currentData()))
+        self.recorder.gain_requests.put(request)
+        dialog.result.setText("Waiting for FPGA readback")
+        dialog.apply_button.setEnabled(False)
+        if dialog.mute_boxes:
+            dialog.mute_button.setEnabled(False)
+
+    def check_live_gain(self, capture, finished=False):
+        if self.pending_gain is None:
+            return
+        request, gains, deadline = self.pending_gain
+        reply = next((g for g in reversed(capture.gain_events) if g["id"] == request), None)
+        if reply is None and not finished and time.monotonic() < deadline:
+            return
+        self.pending_gain = None
+        if reply is None:
+            message = "Control update unconfirmed"
+        elif "error" in reply:
+            message = reply["error"]
+        elif ("mute" in reply) != (gains is None):
+            message = "Unexpected control response"
+        else:
+            if gains is None:
+                self.mute = reply["mute"]
+                self.update_input_controls()
+            else:
+                self.set_gains(gains)
+            message = "FPGA target verified"
+            if "apply_frame" in reply:
+                message += " at frame %d" % reply["apply_frame"]
+        self.statusBar().showMessage(message, 4000)
+        if self.gain_editor is not None:
+            self.gain_editor.result.setText(message)
+            self.gain_editor.apply_button.setEnabled(True)
+            if self.gain_editor.mute_boxes:
+                self.gain_editor.mute_button.setEnabled(True)
 
     def set_gains(self, gains):
         self.gains = list(gains)
-        self.update_gain_control()
+        self.update_input_controls()
 
     def settings(self):
         """(ram, rate, format, mics, frames) from the toolbar; raises ValueError.
@@ -1851,7 +3286,7 @@ class MainWindow(QMainWindow):
         rate = self.rate_box.currentIndex()
         pcm_format = self.format_box.currentData()
         text = self.mics_edit.text().strip()
-        mics = pc.parse_mics(text, self.mic_count() if text == "all" else 32)
+        mics = pc.parse_mics(text, self.mic_count() if text.lower() == "all" else 32)
         frames = int(round(self.duration_box.currentData() * pc.RATES_HZ[rate]))
         return ram, rate, pcm_format, mics, frames
 
@@ -1861,11 +3296,23 @@ class MainWindow(QMainWindow):
                                  "RAM snapshot: every selected mic at full rate into the %s's "
                                  "%s of RAM, then uploaded." % (name, pc.fmt_bytes(limit), name,
                                                                 pc.fmt_bytes(ram_bytes)))
+        text = self.mics_edit.text().strip()
         try:
             ram, rate, pcm_format, mics, _ = self.settings()
-        except ValueError:
+        except ValueError as error:
+            self.set_pill_state(self.mics_edit, "error")
+            self.mics_edit.setToolTip("Invalid slot list: %s (use e.g. 0-7, 0,2,5 or all)" % error)
             self.load_meter.set("⚠ bad mic list")
             return
+        self.mics_edit._last_valid = text
+        count = self.mic_count()
+        if max(mics) >= count:
+            self.set_pill_state(self.mics_edit, "warning")
+            self.mics_edit.setToolTip("Slots exceed this FPGA's %d mics (0-%d)" % (count, count - 1))
+        else:
+            self.set_pill_state(self.mics_edit, "default")
+            self.mics_edit.setToolTip("%d slot%s selected (%s) · 0-%d available" % (
+                len(mics), "" if len(mics) == 1 else "s", pc.mic_ranges(mics), count - 1))
         if ram:
             row = len(mics) * pc.SAMPLE_BYTES[pcm_format]
             seconds = ram_bytes / row / pc.RATES_HZ[rate]
@@ -2018,8 +3465,8 @@ class MainWindow(QMainWindow):
             self.view.t0 = self.view.cursor - self.plot_width() * self.view.spp / 2
         self.view_changed()
 
-    def toggle_fit(self):
-        self.view.fit = self.fit_act.isChecked()
+    def set_vertical_scale(self, action):
+        self.view.vertical_scale = action.data()
         self.canvas.update()
 
     def track_height(self, factor):
@@ -2121,7 +3568,7 @@ class MainWindow(QMainWindow):
             len(store.missing), "" if len(store.missing) == 1 else "s",
             errors, "" if errors == 1 else "s"))
         tracks = self.playing_tracks()
-        mics = pc.mic_ranges([store.channels[t] for t in tracks])
+        mics = pc.mic_ranges(sorted(store.channels[t] for t in tracks))
         if not self.chosen:
             text = "Plays all mics (%s). Click a channel's name to choose." % mics
         else:
@@ -2148,27 +3595,50 @@ class MainWindow(QMainWindow):
         cursors["Frames"].setText("{:,}".format(int(round(b - a))) if b is not None else "–")
         header = store.header
         end = self.capture.end if self.capture and self.capture.end else {}
+        events = self.capture.gain_events if self.capture else []
+        mute = next((e["mute"] for e in reversed(events) if "mute" in e), header.get("mute", 0))
+        applied = next((e["apply_frame"] for e in reversed(events) if "apply_frame" in e), "-")
+        clipped = sorted(m for s, m in zip(store.slots, store.channels)
+                         if end.get("clip_mask", 0) >> s & 1)
         missing = sum(b - a for a, b in store.missing)
         errors = error_count(self.capture)
         values = {
             "Mode": {"ram": "RAM snapshot", "stream": "Stream"}.get(header.get("mode"), "–"),
             "Rate": "%d kHz" % (rate // 1000),
             "Format": pc.FORMAT_NAMES.get(header.get("format"), "–"),
-            "Mics": pc.mic_ranges(store.channels),
+            "Mics": pc.mic_ranges(sorted(store.channels)),
+            "Disconnected": pc.disconnected_text(header),
+            "DC blocker": dc_label(store.dc_block),
+            "Map": "Custom" if store.remapped else "1:1",
+            "Calibration": header.get("cal", "off"),
+            "Invert": hex(header.get("invert", 0)),
+            "Mute mask": hex(mute),
+            "Limiter": str(header.get("limit") or "Off"),
+            "RX R/L": hex(header["phase"]) if "phase" in header else "-",
+            "Epoch ticks": str(end.get("epoch_ticks", "-")),
+            "Apply frame": str(end.get("apply_frame", applied)),
             "Frames": "{:,}".format(store.delivered),
             "Length": fmt_time(store.length / rate, 1e-3),
             "Missing": "⚠ %s in %d gap%s" % ("{:,}".format(missing), len(store.missing),
                                              "" if len(store.missing) == 1 else "s")
                        if missing else "none",
             "Errors": "⚠ %d" % errors if errors else "none",
-            "FIFO peak": "%d of %d" % (end["max_level"], header.get("depth", 0))
-                         if "max_level" in end else "–",
+            "Clipped mics": "⚠ " + pc.mic_ranges(clipped) if clipped else
+                            ("none" if "clip_mask" in end else "–"),
+            "FPGA drops": "⚠ %d" % end["hw_drops"] if end.get("hw_drops") else
+                          ("0" if "hw_drops" in end else "–"),
+            "FIFO peak": "%d of %d" % (end.get("fifo_peak", end.get("max_level")), header.get("depth", 0))
+                         if "fifo_peak" in end or "max_level" in end else "–",
             "Overrun": ("⚠ yes" if end.get("overrun") else "no") if "overrun" in end else "–",
             "USB": link_text(self.capture),
         }
         for name, text in values.items():
+            if name in ("Calibration", "Clipped mics"):
+                info[name].setToolTip(text)
+                if len(text) > 18:
+                    text = text[:6] + "..." + text[-8:]
             info[name].setText(text)
-            bad = text.startswith("⚠")
+            bad = text.startswith("⚠") or (name == "Disconnected" and header.get("disconnected", 0))
             info[name].setStyleSheet("color: %s" % self.palette_colors["critical"].name()
                                      if bad else "")
         self.update_levels()
@@ -2182,7 +3652,9 @@ class MainWindow(QMainWindow):
         span = view.selection if view.selection and view.selection[1] - view.selection[0] >= 1 \
             else None
         a, b = (int(span[0]), int(math.ceil(span[1]))) if span else (0, store.length)
-        key = (a, b, store.length, store.nch, self.dark)
+        meters = (self.capture.end or self.capture.status or {}) if self.capture else {}
+        spikes = meters.get("spikes", [])
+        key = (a, b, store.length, store.nch, self.dark, tuple(spikes))
         if key == self.levels_key or (self.recorder is not None and
                                       time.monotonic() - self.levels_time < 0.5):
             return
@@ -2197,6 +3669,7 @@ class MainWindow(QMainWindow):
         # Items are made once and their text changed in place: making all of
         # them and sizing every row again cost about 50 ms each time.
         table, fs = self.level_table, store.full_scale
+        peaks = ((self.capture.end or {}).get("peak16", []) if self.capture else [])
         new_rows = table.rowCount() != store.nch
         if new_rows:
             table.setRowCount(store.nch)
@@ -2206,6 +3679,8 @@ class MainWindow(QMainWindow):
             rms = math.sqrt(max(s2[t] / count - mean * mean, 0.0))
             peak = max(abs(float(mn[t])), abs(float(mx[t])))
             texts = (str(mic), fmt_db(peak / fs), fmt_db(rms / fs), "%+.2f%%" % (100 * mean / fs))
+            slot = store.slots[t]
+            texts += (str(spikes[slot]) if slot < len(spikes) else "-",)
             for column, text in enumerate(texts):
                 item = table.item(t, column)
                 if item is None:
@@ -2217,6 +3692,8 @@ class MainWindow(QMainWindow):
                 if item.text() != text:
                     item.setText(text)
             name, color = table.item(t, 0), self.mic_color(mic)
+            table.item(t, 1).setToolTip("FPGA peak, whole capture: %d (16-bit units)" % peaks[slot]
+                                        if slot < len(peaks) else "")
             if name.data(Qt.ItemDataRole.DecorationRole) != color:
                 name.setData(Qt.ItemDataRole.DecorationRole, color)
         if new_rows:
@@ -2251,6 +3728,70 @@ class MainWindow(QMainWindow):
             self.show_save_folder()
             self.statusBar().showMessage("Recordings go to " + self.save_folder(), 8000)
 
+    def recent_files(self):
+        raw = self.prefs.value("recent_files", [])
+        if isinstance(raw, str):
+            raw = [raw] if raw else []
+        elif not isinstance(raw, (list, tuple)):
+            raw = []
+        seen, items = set(), []
+        for entry in raw:
+            if not entry:
+                continue
+            path = os.path.abspath(str(entry))
+            key = os.path.normcase(path)
+            if key not in seen:
+                seen.add(key)
+                items.append(path)
+                if len(items) >= MAX_RECENT:
+                    break
+        return items
+
+    def record_recent(self, path):
+        if not path:
+            return
+        path = os.path.abspath(path)
+        key = os.path.normcase(path)
+        items = [path] + [p for p in self.recent_files() if os.path.normcase(p) != key]
+        self.prefs.setValue("recent_files", items[:MAX_RECENT])
+        self.rebuild_recent_menu()
+
+    def clear_recent(self):
+        self.prefs.setValue("recent_files", [])
+        self.rebuild_recent_menu()
+
+    def open_recent(self, path):
+        if self.recorder is not None:
+            self.statusBar().showMessage("Stop the capture before opening a file", 4000)
+            return
+        if not os.path.exists(path):
+            key = os.path.normcase(os.path.abspath(path))
+            items = [p for p in self.recent_files() if os.path.normcase(p) != key]
+            self.prefs.setValue("recent_files", items)
+            self.rebuild_recent_menu()
+            QMessageBox.warning(self, "Open Recent", "Capture file no longer exists:\n%s" % path)
+            return
+        self.open_path(path)
+
+    def rebuild_recent_menu(self):
+        self.recent_menu.clear()
+        items = self.recent_files()
+        if not items:
+            empty = self.recent_menu.addAction("No Recent Captures")
+            empty.setEnabled(False)
+            self.clear_recent_act = None
+            return
+        for idx, path in enumerate(items, 1):
+            label = os.path.basename(path).replace("&", "&&")
+            act = self.recent_menu.addAction(f"&{idx}  {label}")
+            act.setToolTip(path)
+            act.setStatusTip(path)
+            act.setData(path)
+            act.triggered.connect(lambda _checked=False, p=path: self.open_recent(p))
+        self.recent_menu.addSeparator()
+        self.clear_recent_act = self.recent_menu.addAction("&Clear Recent Captures")
+        self.clear_recent_act.triggered.connect(self.clear_recent)
+
     def open_dialog(self):
         path, _ = QFileDialog.getOpenFileName(self, "Open capture", self.save_folder(),
                                               "PDM captures (*.pdmcap)")
@@ -2264,6 +3805,7 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "Open capture", str(error))
             return
         self.show_capture(capture, path)
+        self.record_recent(path)
         self.statusBar().showMessage("Opened %s%s" % (
             path, " (the file ends early: the recording did not finish)"
             if capture.truncated is not None else ""), 8000)
@@ -2281,6 +3823,7 @@ class MainWindow(QMainWindow):
             if self.capture is capture and self.path == source:
                 self.path = path
                 self.setWindowTitle("PDM Capture — %s" % os.path.basename(path))
+            self.record_recent(path)
 
         self.start_writer(lambda progress: shutil.copyfile(source, path), "Saving capture",
                           "Saved %s" % path, saved)
@@ -2315,6 +3858,28 @@ class MainWindow(QMainWindow):
         capture = self.capture
         self.start_writer(lambda progress: pc.write_wavs(capture, outputs, a, b, progress),
                           "Exporting WAV", message, total=len(outputs))
+
+    def export_mix(self):
+        if self.store is None or self.recorder or self.writer_busy():
+            return
+        store = self.store
+        a, b = 0, store.length
+        if self.view.selection:
+            a, b = int(self.view.selection[0]), math.ceil(self.view.selection[1])
+        if b <= a:
+            return
+        mode, gain = self.playback_mode.currentData(), self.playback_gain.value()
+        tracks = self.playing_tracks()
+        stem = os.path.splitext(self.path)[0] if self.path else "demo"
+        path, _ = QFileDialog.getSaveFileName(self, "Export Playback Mix", stem + "_" + mode + ".wav",
+                                               "WAV (*.wav)")
+        if not path:
+            return
+        if self.path and os.path.abspath(path) == os.path.abspath(self.path):
+            QMessageBox.warning(self, "Export Playback Mix", "Choose a file other than the capture.")
+            return
+        self.start_writer(lambda progress: Player.write_mix(path, store, a, b, tracks, mode, gain),
+                          "Exporting playback mix", "Wrote stereo playback mix: " + path)
 
     def writer_busy(self):
         """One Save As or export at a time."""
@@ -2354,7 +3919,7 @@ class MainWindow(QMainWindow):
 
     # ------------------------------------------------------------ device
 
-    def device_info(self):
+    def query_info(self):
         port = self.port_box.currentData()
         try:
             QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
@@ -2370,8 +3935,13 @@ class MainWindow(QMainWindow):
             QApplication.restoreOverrideCursor()
         self.port_info[port] = info
         self.update_bandwidth()
-        self.update_gain_control()
-        QMessageBox.information(self, "Device info", json.dumps(info, indent=2))
+        self.update_input_controls()
+        return info
+
+    def device_info(self):
+        info = self.query_info()
+        if info:
+            QMessageBox.information(self, "Device info", json.dumps(info, indent=2))
 
     def toggle_run(self):
         if self.recorder is not None:
@@ -2404,7 +3974,9 @@ class MainWindow(QMainWindow):
             return
         # The mic list is resolved once the capturer says how many it has.
         self.recorder = Recorder(port, (ram, rate, pcm_format, self.mics_edit.text().strip(), frames),
-                                 path, self.link_factory, self.gains)
+                                 path, self.link_factory, self.gains, self.dc_block, self.channel_map,
+                                 self.exclude_disconnected, self.polarity, self.calibration, self.delay,
+                                 self.fir, self.spike, self.agc, self.mute, self.limit, self.phase)
         self.recorder.finished.connect(self.recording_done)
         self.capture, self.path, self.store = None, path, None
         self.runs_done = 0
@@ -2426,17 +3998,22 @@ class MainWindow(QMainWindow):
         self.run_act.setText("Stop" if on else "Start")
         self.run_act.setToolTip("Stop capturing (R)" if on else
                                 "Start capturing (R); press again to stop")
-        for act in (self.play_act, self.save_act, self.export_act, self.export_each_act):
+        for act in (self.open_act, self.play_act, self.save_act, self.export_act,
+                    self.export_each_act, self.export_mix_act, self.refresh_act):
             act.setEnabled(not on)
+        self.recent_menu.setEnabled(not on)
         for widget in (self.mode_box, self.rate_box, self.format_box, self.mics_edit,
                        self.duration_box, self.port_box, self.refresh_button):
             widget.setEnabled(not on)
-        self.update_gain_control()
+        self.update_input_controls()
         self.refresh_icons()
 
     def stop(self):
         if self.recorder is not None:
             self.recorder.request_stop()
+            if self.gain_editor is not None:
+                self.gain_editor.reject()
+            self.update_input_controls()
             self.set_state("Stopping", "warning")
         elif self.player.playing():
             self.player.stop()
@@ -2448,10 +4025,16 @@ class MainWindow(QMainWindow):
         if self.store is None:
             self.capture = capture
             self.store = TrackStore(capture.header)
+            self.update_input_controls()
             self.layout_tracks()
             self.setWindowTitle("PDM Capture — %s" % os.path.basename(self.path))
         before = self.runs_done
+        events = self.store.gain_events_seen
         self.store, self.runs_done = store_from_capture(capture, self.store, self.runs_done)
+        self.store.gain_live = self.recorder is not None
+        self.check_live_gain(capture, finished=self.recorder is None)
+        if events != self.store.gain_events_seen:
+            self.canvas.update()
         return self.runs_done != before
 
     def tick(self):
@@ -2460,6 +4043,9 @@ class MainWindow(QMainWindow):
             capture = self.recorder.capture
             if self.ingest(capture):
                 if self.store.header.get("mode") == "ram" and self.state[0] != "Stopping":
+                    if self.gain_editor is not None:
+                        self.gain_editor.reject()
+                    self.update_input_controls()
                     self.set_state("Uploading from RAM", "warning")
                 self.view_changed()
             status = capture.status if capture is not None else None
@@ -2480,6 +4066,8 @@ class MainWindow(QMainWindow):
 
     def recording_done(self):
         recorder, self.recorder = self.recorder, None
+        if self.gain_editor is not None:
+            self.gain_editor.reject()
         self.closing = recorder.closing  # The capture file may still be closing.
         if recorder.info is not None:
             self.port_info[recorder.port] = recorder.info
@@ -2509,13 +4097,29 @@ class MainWindow(QMainWindow):
             self.store, self.runs_done = store_from_capture(self.capture)
         self.levels_key = None
         self.fit()
+        self.record_recent(self.path)
         self.statusBar().showMessage("Saved %s (stopped: %s)%s" % (
-            os.path.relpath(self.path), end.get("stop", "?"),
+            self.path, end.get("stop", "?"),
             "".join("; " + line for line in pc.usb_loss_lines(self.capture))))
         if error:
             QMessageBox.warning(self, "Capture", error)
 
     # ------------------------------------------------------------ playback
+
+    def set_playback_gain(self, value):
+        mode = self.playback_mode.currentData()
+        if mode in self.playback_gains:
+            self.playback_gains[mode] = value
+
+    def update_playback_mode(self):
+        if self.player.playing():
+            self.stop()
+        index = self.playback_mode.currentIndex()
+        self.playback_group.actions()[index].setChecked(True)
+        self.playback_mode.setToolTip(self.playback_mode.itemData(index, Qt.ItemDataRole.ToolTipRole))
+        mode = self.playback_mode.currentData()
+        self.playback_gain.setEnabled(mode in self.playback_gains)
+        self.playback_gain.setValue(self.playback_gains.get(mode, 0))
 
     def toggle_play(self):
         if self.recorder is not None or self.store is None:
@@ -2533,7 +4137,16 @@ class MainWindow(QMainWindow):
             if b - a < 2:
                 a = 0
         tracks = self.playing_tracks()
-        if self.player.play(self.store, a, b, tracks, self.normalize_act.isChecked(), self.play_done):
+        try:
+            started = self.player.play(self.store, a, b, tracks, self.playback_mode.currentData(),
+                                       self.play_done, self.playback_gain.value())
+        except ImportError as error:
+            QMessageBox.warning(self, "Playback", "Install the GUI requirements: %s" % error)
+            return
+        except ValueError as error:
+            QMessageBox.warning(self, "Playback", str(error))
+            return
+        if started:
             self.play_act.setText("Stop")
             self.refresh_icons()
             self.set_state("Playing", "accent")
