@@ -448,6 +448,102 @@ done:
 }
 #endif
 
+/* Small draw buffers share physical memory chunks. Rendering to one must keep
+ * CPU writes to its neighbours that are still in the cache, and freeing one must
+ * not leave dirty lines behind for the next buffer at that address. */
+static bool test_small_buffers(void)
+{
+    enum { COUNT = 128, ROUNDS = 4, WIDTH = 48, HEIGHT = 32 };
+    static lv_draw_buf_t *bufs[COUNT];
+    lv_display_t *display = lv_display_create(WIDTH, HEIGHT);
+    lv_obj_t *canvas = display ? lv_canvas_create(lv_display_get_screen_active(display)) : NULL;
+    bool passed = false;
+    if(!canvas) goto done;
+
+    for(unsigned round = 0; round < ROUNDS; round++) {
+        for(unsigned i = 0; i < COUNT; i++) {
+            if(bufs[i]) continue;
+            bufs[i] = i % 4 == 0 ? lv_draw_buf_create(WIDTH, HEIGHT, LV_COLOR_FORMAT_XRGB8888, 0)
+                      : lv_draw_buf_create(5 + (i * 7 + round) % 90, 3 + (i * 5) % 70, LV_COLOR_FORMAT_A8, 0);
+            if(!bufs[i] || (uintptr_t)bufs[i]->data % LV_DRAW_BUF_ALIGN) {
+                printf("FAIL small buffer %u: missing or misaligned\n", i);
+                goto done;
+            }
+        }
+        for(unsigned i = 0; i < COUNT; i++) memset(bufs[i]->data, 0xa5, bufs[i]->data_size);
+
+        for(unsigned i = 0; i < COUNT; i += 4) {
+            lv_layer_t layer;
+            lv_draw_fill_dsc_t fill;
+            lv_area_t area = {0, 0, WIDTH - 1, HEIGHT - 1};
+            lv_canvas_set_draw_buf(canvas, bufs[i]);
+            lv_canvas_init_layer(canvas, &layer);
+            lv_draw_fill_dsc_init(&fill);
+            fill.color = lv_color_hex(0x303030);
+            lv_draw_fill(&layer, &fill, &area);
+            /* Queue the fill, then write to the neighbours before it completes. */
+            lv_draw_dispatch_layer(display, &layer);
+            for(unsigned n = i + 1; n < i + 4; n++) memset(bufs[n]->data, n + round, bufs[n]->data_size);
+            lv_canvas_finish_layer(canvas, &layer);
+        }
+        if(!lv_k230_vglite_wait_idle()) goto done;
+
+        for(unsigned i = 0; i < COUNT; i++) {
+            for(uint32_t n = 0; n < bufs[i]->data_size; n++) {
+                if(i % 4 == 0 && (n % 4 == 3 || n % bufs[i]->header.stride >= WIDTH * 4)) continue;
+                uint8_t expected = i % 4 == 0 ? 0x30 : (uint8_t)(i + round);
+                if(bufs[i]->data[n] != expected) {
+                    printf("FAIL small buffer %u round %u byte %u: %02x, expected %02x\n",
+                           i, round, n, bufs[i]->data[n], expected);
+                    goto done;
+                }
+            }
+        }
+
+        /* Leave gaps of different sizes for the next round. */
+        for(unsigned i = 0; i < COUNT; i++) {
+            unsigned victim = (i * 37) % COUNT;
+            if((victim + round) % 3 == 0) continue;
+            lv_draw_buf_destroy(bufs[victim]);
+            bufs[victim] = NULL;
+        }
+    }
+
+    lv_draw_buf_t *old = lv_draw_buf_create(WIDTH, HEIGHT, LV_COLOR_FORMAT_A8, 0);
+    if(!old) goto done;
+    const uint8_t *address = old->data;
+    memset(old->data, 0xee, old->data_size);
+    lv_draw_buf_destroy(old);
+    lv_draw_buf_t *reused = lv_draw_buf_create(WIDTH, HEIGHT, LV_COLOR_FORMAT_A8, 0);
+    if(!reused) goto done;
+    bool stale = false;
+    k_u64 phys;
+    if(reused->data == address && lv_k230_vglite_get_buffer_phys(reused->data, reused->data_size, &phys)) {
+        /* Only what was written back before the buffer was freed survives this. */
+        lv_draw_buf_invalidate_cache(reused, NULL);
+        for(uint32_t n = 0; n < reused->data_size; n++) stale |= reused->data[n] != 0xee;
+    }
+    else {
+        printf("SKIP small buffer stale check: %s\n",
+               reused->data != address ? "address not reused" : "no physical address");
+    }
+    lv_draw_buf_destroy(reused);
+    if(stale) {
+        printf("FAIL small buffer was freed with dirty cache lines\n");
+        goto done;
+    }
+    passed = true;
+    printf("PASS small buffers: %u buffers, %u rounds\n", COUNT, ROUNDS);
+done:
+    if(canvas) lv_obj_delete(canvas);
+    for(unsigned i = 0; i < COUNT; i++) {
+        if(bufs[i]) lv_draw_buf_destroy(bufs[i]);
+        bufs[i] = NULL;
+    }
+    if(display) lv_display_delete(display);
+    return passed;
+}
+
 bool lvgl_run_render_regressions(void)
 {
     unsigned total = 0, passed = 0;
@@ -463,6 +559,8 @@ bool lvgl_run_render_regressions(void)
     }
     total++;
     if(test_gpu_handoff()) passed++;
+    total++;
+    if(test_small_buffers()) passed++;
     for(unsigned cache = 0; cache <= 1; cache++) {
         unsigned cache_size = cache ? 256 * 1024 : 0;
         lv_image_cache_resize(cache_size, true);
