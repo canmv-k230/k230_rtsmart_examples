@@ -3,6 +3,7 @@
 #include <chrono>
 #include <unistd.h>
 #include <signal.h>
+#include <termios.h>
 #include <thread>
 #include "smart_ipc.h"
 #include "scoped_timing.hpp"
@@ -11,9 +12,29 @@ using namespace std::chrono_literals;
 
 std::atomic<bool> g_exit_flag{false};
 
-static void sigHandler(int sig_no) {
+/* 关掉终端的 ISIG：此后 Ctrl-C 只是一个普通输入字节，内核收字符的路径不再给本进程发信号。
+ * 进程退出时内核会自己把终端设置还给 shell，不需要在这里恢复。 */
+static void disable_tty_sigint() {
+    for (int fd = 0; fd <= 2; fd++) {
+        struct termios tio;
+        if (tcgetattr(fd, &tio) != 0) continue;
+        tio.c_lflag &= ~ISIG;
+        tcsetattr(fd, TCSANOW, &tio);
+        return;
+    }
+}
+
+/* 只响应第一次 SIGINT。清理期间再收到信号会打穿内核 rt_mutex_take 的断言（已实测），
+ * 而仅仅把处置设成 SIG_IGN 是不够的 —— 内核投递时不看处置，照样会把线程从可中断
+ * 等待里唤醒，所以这里还要把终端的 ISIG 一并关掉。
+ * 信号处理里只用异步信号安全的调用，所以用 write 而不是 printf。 */
+static void sigHandler(int) {
+    disable_tty_sigint();
+    signal(SIGINT, SIG_IGN);
     g_exit_flag.store(true);
-    printf("exit_flag true\n");
+    static const char kMsg[] = "exit_flag true\n";
+    ssize_t unused = write(STDOUT_FILENO, kMsg, sizeof(kMsg) - 1);
+    (void)unused;
 }
 
 static void Usage() {

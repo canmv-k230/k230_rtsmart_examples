@@ -183,19 +183,41 @@ static int get_default_ip(char *ip_str, int str_len) {
     return 0;
 }
 
+/**
+ * @brief 把 total_ms 切成小片睡，running 变 false 就立刻返回。
+ * @return 睡满返回 true；中途被要求退出返回 false。
+ */
+static bool interruptible_sleep(int total_ms, const std::atomic<bool> &running) {
+    const int step_ms = 100;
+
+    while (total_ms > 0) {
+        if (!running.load()) return false;
+        int slice = total_ms < step_ms ? total_ms : step_ms;
+        std::this_thread::sleep_for(std::chrono::milliseconds(slice));
+        total_ms -= slice;
+    }
+    return running.load();
+}
+
+/**
+ * @brief 等默认路由拿到 IPv4 地址。
+ * @return 0 拿到；-1 重试完仍然没有；-2 中途被要求退出。
+ */
 static int get_valid_ip_with_retry(char *ip_str, int str_len,
-                           int max_retry, int interval_ms) {
+                           int max_retry, int interval_ms,
+                           const std::atomic<bool> &running) {
     if (ip_str == NULL || str_len < 16 || max_retry <= 0 || interval_ms <= 0) {
         return -1;
     }
 
     for (int i = 0; i < max_retry; i++) {
+        if (!running.load()) return -2;
         if (get_default_ip(ip_str, str_len) == 0) {
             return 0;
         }
         printf("Default route has no IPv4 address, retrying (%d/%d)...\n",
                i + 1, max_retry);
-        usleep(interval_ms * 1000);
+        if (!interruptible_sleep(interval_ms, running)) return -2;
     }
     return -1;
 }
@@ -300,7 +322,7 @@ void MySmartIPC::RtspThreadMain() {
     while (streaming_running_) {
         if (srv->Init(port_, nullptr) < 0) {
             printf("RTSP initialization failed, retrying in %d milliseconds...\n", RETRY_INTERVAL_MS);
-            std::this_thread::sleep_for(std::chrono::milliseconds(RETRY_INTERVAL_MS));
+            interruptible_sleep(RETRY_INTERVAL_MS, streaming_running_);
             continue;
         }
         printf("rtsp server init ok\n");
@@ -317,14 +339,14 @@ void MySmartIPC::RtspThreadMain() {
         } else {
             printf("Unsupported video codec type, retrying in %d milliseconds...\n", RETRY_INTERVAL_MS);
             srv->DeInit();
-            std::this_thread::sleep_for(std::chrono::milliseconds(RETRY_INTERVAL_MS));
+            interruptible_sleep(RETRY_INTERVAL_MS, streaming_running_);
             continue;
         }
 
         if (srv->CreateSession(stream_url_, session_attr) < 0) {
             printf("RTSP session creation failed, retrying in %d milliseconds...\n", RETRY_INTERVAL_MS);
             srv->DeInit();
-            std::this_thread::sleep_for(std::chrono::milliseconds(RETRY_INTERVAL_MS));
+            interruptible_sleep(RETRY_INTERVAL_MS, streaming_running_);
             continue;
         }
 
@@ -332,7 +354,8 @@ void MySmartIPC::RtspThreadMain() {
         streaming_ready_ = true;
 
         char ip[16];
-        if (get_valid_ip_with_retry(ip, sizeof(ip), 10, 1000) == 0) {
+        int ip_ret = get_valid_ip_with_retry(ip, sizeof(ip), 10, 1000, streaming_running_);
+        if (ip_ret == 0) {
             const char* original_rtsp_url = srv->GetRtspUrl(stream_url_);
             if (original_rtsp_url == NULL) {
                 printf("Failed to get original RTSP URL\n");
@@ -344,7 +367,8 @@ void MySmartIPC::RtspThreadMain() {
                     printf("RTSP service started successfully (original URL): %s\n", original_rtsp_url);
                 }
             }
-        } else {
+        } else if (ip_ret != -2) {
+            /* -2 是等地址期间收到了退出请求，这时候再报"服务已启动"是误导 */
             printf("Failed to get local IP address\n");
             printf("RTSP service started successfully: %s\n", srv->GetRtspUrl(stream_url_));
         }
@@ -608,10 +632,12 @@ void MySmartIPC::WebRtcThreadMain() {
     streaming_ready_ = true;
 
     char webrtc_ip[16];
-    if (get_valid_ip_with_retry(webrtc_ip, sizeof(webrtc_ip), 10, 1000) == 0) {
+    int webrtc_ip_ret = get_valid_ip_with_retry(webrtc_ip, sizeof(webrtc_ip), 10, 1000,
+                                                streaming_running_);
+    if (webrtc_ip_ret == 0) {
         printf("[WebRTC] Open in browser: http://%s:%d/\n",
                webrtc_ip, port_);
-    } else {
+    } else if (webrtc_ip_ret != -2) {
         printf("[WebRTC] HTTP signaling server starting on port %d (IP unavailable)\n", port_);
     }
 
